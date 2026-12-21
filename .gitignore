@@ -1,0 +1,14 @@
+.gradle/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+.kotlin/
+captures/
+.externalNativeBuild/
+.cxx/
+dist/
+
+# Generated at build time by the generateLut Gradle task.
+app/src/main/assets/luts/warm_natural_33.cube

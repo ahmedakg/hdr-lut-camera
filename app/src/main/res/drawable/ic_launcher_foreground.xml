@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Camera body -->
+    <path
+        android:fillColor="#FFF5F7FA"
+        android:pathData="M33,38 L43,38 L47,33 L61,33 L65,38 L75,38 A6,6 0 0 1 81,44 L81,68 A6,6 0 0 1 75,74 L33,74 A6,6 0 0 1 27,68 L27,44 A6,6 0 0 1 33,38 Z" />
+
+    <!-- Lens outer ring -->
+    <path
+        android:fillColor="#FF101418"
+        android:pathData="M42,56 a12,12 0 1 0 24,0 a12,12 0 1 0 -24,0 z" />
+
+    <!-- Lens glass with a warm highlight -->
+    <path
+        android:fillColor="#FFF2C14E"
+        android:pathData="M48,56 a6,6 0 1 0 12,0 a6,6 0 1 0 -12,0 z" />
+
+    <!-- Small flash dot -->
+    <path
+        android:fillColor="#FFF2C14E"
+        android:pathData="M71,45 a2.5,2.5 0 1 0 5,0 a2.5,2.5 0 1 0 -5,0 z" />
+</vector>

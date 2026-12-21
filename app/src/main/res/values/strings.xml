@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">HDR LUT Camera</string>
+    <string name="lut_label_format">LUT: %1$s</string>
+    <string name="shutter_description">Take a photo</string>
+    <string name="permission_needed">Camera permission is needed to show the viewfinder. Tap the round button to allow it.</string>
+    <string name="permission_blocked">Camera permission is blocked. Tap the round button to open phone Settings, then allow Camera for this app.</string>
+    <string name="camera_not_ready">The camera is not ready yet. Please wait a moment.</string>
+    <string name="still_saving">Saving photo…</string>
+    <string name="still_saved">Saved camera JPEG to the gallery. In Phase 1 the LUT is on the viewfinder only.</string>
+</resources>
