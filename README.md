@@ -3,21 +3,21 @@
 An Android camera app for natural, iPhone-style colour science. It uses Camera2, RAW capture,
 OpenGL ES 3.0, a C++17 RAW pipeline and a 33x33x33 `.cube` 3D LUT.
 
-The work is split into 3 gated phases. Phase 1 and **Phase 2** are in this repository today.
+All 3 phases are built. The app is final for this plan.
 
 | Phase | Status | What it does |
 | --- | --- | --- |
 | 1 | Built | Live viewfinder with filmic highlight roll-off + 33x33x33 3D LUT, shutter button, camera permission, clear error messages |
 | 2 | Built | One RAW capture -> C++17 linear pipeline (demosaic, WB, CCM, same roll-off + LUT) -> JPEG in MediaStore |
-| 3 | Not started | 5-frame underexposed RAW burst -> aligned HDR merge -> demosaic -> JPEG |
+| 3 | Built | 5-frame underexposed RAW burst -> aligned HDR merge -> demosaic -> JPEG in MediaStore |
 
 ## Architecture plan (5 lines)
 
 1. **UI layer** - `MainActivity` shows a `GLSurfaceView`, a shutter button, a LUT label and a message box. It handles the CAMERA permission and passes a preview `Surface` to the camera layer.
-2. **Camera layer** - `CameraController` checks `REQUEST_AVAILABLE_CAPABILITIES_RAW`, reads the Bayer arrangement, picks the preview size and the largest RAW_SENSOR size from `SCALER_STREAM_CONFIGURATION_MAP`, keeps the session on `CameraThread`, and keeps a RAW_SENSOR `ImageReader` (maxImages 4) and its `CaptureCallback` on `StillCaptureThread`. It pairs each `Image` with its `CaptureResult` by `SENSOR_TIMESTAMP` and closes every `Image` right after the RAW plane is copied to native memory.
+2. **Camera layer** - `CameraController` checks `REQUEST_AVAILABLE_CAPABILITIES_RAW` and manual exposure support, reads the Bayer arrangement, picks the preview size and the largest RAW_SENSOR size from `SCALER_STREAM_CONFIGURATION_MAP`, keeps the session on `CameraThread`, and keeps a RAW_SENSOR `ImageReader` (maxImages 7) and its burst `CaptureCallback` on `StillCaptureThread`. The shutter sends one 5-frame burst at EV -2.0, -1.0, 0.0, 0.0, -1.0 with manual exposure from the latest preview `CaptureResult`. Every `Image` is paired with its `CaptureResult` by `SENSOR_TIMESTAMP` and closed right after its RAW plane is copied to native memory.
 3. **Render layer** - `PreviewRenderer` turns the `SurfaceTexture` into an OpenGL ES 3.0 OES texture. The fragment shader applies the filmic roll-off, then the 33x33x33 LUT (`sampler3D`) with `(c * (33 - 1) + 0.5) / 33`, then the display orientation matrix fits it to the screen.
-4. **Native layer** - `RawProcessor.kt` is the JNI bridge. `app/src/main/cpp/raw_pipeline.cpp` (C++17, off the UI thread) does black level, white level, white balance gains, all-four-arrangement bilinear demosaic, CCM to linear sRGB, sRGB encoding, the same filmic roll-off and the same 33x33x33 LUT. Kotlin encodes the result as JPEG and saves it through MediaStore.
-5. **Edge cases** - No camera, no RAW support, non-Bayer RAW sensor, no usable RAW size, missing or blocked permission, rotation (portrait and both landscapes), camera disconnect, time-out or timestamp mismatch on a capture, MediaStore save failure (Android 9 without storage permission), missing LUT asset, missing native library, low memory, and devices that cannot start GL. Each case shows a clear message and does not crash.
+4. **Native layer** - `RawProcessor.kt` is the JNI bridge. `app/src/main/cpp/raw_pipeline.cpp` (C++17, off the UI thread) aligns the burst to the 0.0 EV reference with 2x2 Bayer tile block matching, merges in exposure-normalised Bayer space, then does bilinear demosaic (all four arrangements), white balance gains, CCM to linear sRGB, sRGB encoding, the same filmic roll-off and the same 33x33x33 LUT. Kotlin encodes the result as JPEG and saves it through MediaStore.
+5. **Edge cases** - No camera, no RAW support, no manual exposure support, non-Bayer RAW sensor, no usable RAW size, missing or blocked permission, rotation (portrait and both landscapes), camera disconnect, time-out or timestamp mismatch on a burst frame, MediaStore save failure (Android 9 without storage permission), missing LUT asset, missing native library, low memory, and devices that cannot start GL. Each case shows a clear message and does not crash.
 
 ## File tree
 
@@ -62,11 +62,11 @@ hdr-lut-camera/
 
 - Android Gradle Plugin 8.7.3, Gradle 8.9, Kotlin 2.0.21, JDK 17.
 - `minSdk 28`, `compileSdk 35`, `targetSdk 35`.
-- NDK 27.0.12077973 with C++17 and CMake 3.22.1 (needed from Phase 2 on).
+- NDK 27.0.12077973 with C++17 and CMake 3.22.1.
 - ABIs in the APK: `arm64-v8a` and `armeabi-v7a`.
 - No third-party libraries. Only the Android framework, the Kotlin standard library and the C++ standard library.
 
-## Phase 1 behaviour
+## Viewfinder (Phase 1)
 
 - The viewfinder shows the back camera through OpenGL ES 3.0 with the filmic roll-off and the
   "Warm Natural 33" LUT. The LUT is loaded from `assets/luts/warm_natural_33.cube`.
@@ -77,25 +77,33 @@ hdr-lut-camera/
   request it, so saving a still shows a clear message on Android 9. Android 10 and newer save
   without any storage permission.
 
-## Phase 2 behaviour
+## Shutter: 5-frame HDR RAW burst (Phase 3)
 
-- The shutter button takes **one RAW frame** from a `RAW_SENSOR` ImageReader at the largest RAW
-  size the camera reports, with 4 buffers (`maxImages = 4`). The camera's noise reduction and
-  edge sharpening are off for the capture.
+- The shutter sends one burst of **5 RAW frames** to a `RAW_SENSOR` ImageReader at the largest
+  RAW size the camera reports, with 7 buffers (`maxImages = 7`).
+- Exposure is manual, taken from the latest preview `CaptureResult`: the same ISO for all
+  frames, with exposure time scaled for EV **-2.0, -1.0, 0.0, 0.0, -1.0**. The camera's noise
+  reduction and edge sharpening are off for the burst.
 - `SENSOR_INFO_COLOR_FILTER_ARRANGEMENT` is read (RGGB, GRBG, GBRG or BGGR). A non-Bayer or
   unknown RAW sensor gets a clear message and the camera does not start.
-- The RAW plane is copied into native memory using the plane's `rowStride` and `pixelStride`,
-  then the `Image` is closed at once. The `CaptureResult` is paired with the frame by
-  `SENSOR_TIMESTAMP`; a mismatch or an 8-second time-out shows a clear message.
+- Each RAW plane is copied into its own native slot using the plane's `rowStride` and
+  `pixelStride`, then the `Image` is closed at once. Each frame is paired with its
+  `CaptureResult` by `SENSOR_TIMESTAMP`; a mismatch, a missing frame or a 12-second time-out
+  shows a clear message.
 - The C++17 pipeline runs on its own worker thread (`RawProcessThread`):
-  1. Per-colour black level from `SENSOR_DYNAMIC_BLACK_LEVEL` (or `SENSOR_BLACK_LEVEL_PATTERN`)
-     and white level from `SENSOR_INFO_WHITE_LEVEL`.
-  2. Per-colour white balance gains from `COLOR_CORRECTION_GAINS`.
-  3. Bilinear demosaic for all four Bayer arrangements.
-  4. Colour correction matrix from `COLOR_CORRECTION_TRANSFORM` to linear sRGB.
-  5. sRGB encoding, the same filmic roll-off (knee 0.85) and the same 33x33x33 LUT with
+  1. Per-frame black level (R, Gr, Gb, B) and the device white level.
+  2. 2x2 Bayer tile block-match alignment of every frame to the first 0.0 EV frame. Tile
+     shifts are whole tiles, so pixel shifts are even and the Bayer phase stays the same.
+  3. Exposure-normalised weighted merge in Bayer space. Pixels near saturation in their own
+     frame (above 0.95) lose weight, so the underexposed frames keep highlight detail above
+     the 0.0 EV clipping point. Pixels that disagree with the 0.0 EV reference lose weight,
+     which suppresses ghosts from motion.
+  4. Bilinear demosaic for all four Bayer arrangements.
+  5. White balance gains and colour correction matrix from the 0.0 EV reference frame, to
+     linear sRGB.
+  6. sRGB encoding, the same filmic roll-off (knee 0.85) and the same 33x33x33 LUT with
      `(c * (33 - 1) + 0.5) / 33` as the viewfinder.
-  6. Rotation to upright for the current phone orientation.
+  7. Rotation to upright for the current phone orientation.
 - The result is encoded as a JPEG (quality 95) and saved to
   `Pictures/HDR LUT Camera` through MediaStore. The toast says "Saved HDR LUT photo to the
   gallery." The viewfinder stays the same as Phase 1.
