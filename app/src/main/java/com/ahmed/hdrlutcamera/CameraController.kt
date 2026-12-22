@@ -26,6 +26,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
 import android.provider.MediaStore
+import android.util.Range
 import android.util.Size
 import android.view.Surface
 import android.view.WindowManager
@@ -34,15 +35,20 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executor
+import kotlin.math.roundToLong
 
 /**
  * Owns the Camera2 preview session (GLSurfaceView SurfaceTexture) and the RAW_SENSOR
  * ImageReader used by the shutter button.
  *
+ * Phase 3 shutter flow: one 5-frame RAW burst with manual exposure taken from the latest
+ * preview CaptureResult, at EV -2.0, -1.0, 0.0, 0.0, -1.0. The C++17 pipeline aligns,
+ * merges, demosaics and renders the burst, then the JPEG goes to MediaStore.
+ *
  * Threading:
  *  - All camera/session state lives on "CameraThread".
- *  - The RAW ImageReader and the CaptureCallback run on "StillCaptureThread", so the Image
- *    and its CaptureResult are paired by SENSOR_TIMESTAMP without locks around camera state.
+ *  - The RAW ImageReader and the burst CaptureCallback run on "StillCaptureThread", so
+ *    every Image and its CaptureResult are paired by SENSOR_TIMESTAMP.
  *  - The C++17 pipeline and JPEG encoding run on "RawProcessThread".
  *  - Every Image is closed right after its RAW plane is copied into native memory.
  */
@@ -80,6 +86,11 @@ class CameraController(
     private var afModes: IntArray? = null
     private var awbModes: IntArray? = null
     private var blackPattern: BlackLevelPattern? = null
+    private var exposureRange: Range<Long>? = null
+    private var sensitivityRange: Range<Int>? = null
+    private var latestExposureTimeNs: Long? = null
+    private var latestSensitivity: Int? = null
+    private var latestFrameDurationNs: Long? = null
 
     // Values set during openCamera() and read by the capture thread.
     @Volatile
@@ -93,29 +104,41 @@ class CameraController(
 
     private val executor = Executor { command -> cameraHandler.post(command) }
 
-    // Shared state for one in-flight RAW capture. Guarded by rawLock.
+    // Shared state for one in-flight RAW burst. Guarded by rawLock.
     private val rawLock = Any()
     private var stillInFlight = false
-    private var rawMatched = false
-    private var pendingImage: RawImageData? = null
+    private var burstDispatched = false
+    private var imageCount = 0
+    private var resultCount = 0
+    private val receivedImages = ArrayList<RawImageData>()
     private val resultsByTimestamp = HashMap<Long, RawResultData>()
+    private val matchedFrames = ArrayList<MatchedFrame>()
 
-    private class RawImageData(val timestamp: Long, val width: Int, val height: Int)
+    private class RawImageData(val timestamp: Long, val slot: Int, val width: Int, val height: Int)
 
-    private class RawResultData(val black: FloatArray, val gains: FloatArray, val ccm: FloatArray)
+    private class RawResultData(
+        val black: FloatArray,
+        val gains: FloatArray,
+        val ccm: FloatArray,
+        val exposureTimeNs: Long
+    )
+
+    private class MatchedFrame(
+        val timestamp: Long,
+        val image: RawImageData,
+        val result: RawResultData
+    )
 
     private val captureTimeout = Runnable {
         var timedOut = false
         synchronized(rawLock) {
-            if (stillInFlight && !rawMatched) {
-                stillInFlight = false
-                pendingImage = null
-                resultsByTimestamp.clear()
+            if (stillInFlight && !burstDispatched) {
+                clearBurstStateLocked()
                 timedOut = true
             }
         }
         if (timedOut) {
-            listener.onStillError("The camera did not deliver the RAW photo in time. Please try again.")
+            listener.onStillError("The camera did not deliver all 5 RAW frames in time. Please try again.")
         }
     }
 
@@ -136,7 +159,7 @@ class CameraController(
         }
     }
 
-    /** Takes one RAW photo, processes it in C++ and saves the JPEG to MediaStore. */
+    /** Takes one 5-frame RAW burst, merges it in C++ and saves the JPEG to MediaStore. */
     fun takePicture() {
         cameraHandler.post { takePictureInternal() }
     }
@@ -204,6 +227,18 @@ class CameraController(
                 return
             }
 
+            // HDR burst needs manual exposure, so the camera must support manual sensor control.
+            if (!capabilities.contains(
+                    CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR
+                )
+            ) {
+                listener.onCameraError(
+                    "This phone's RAW camera does not support manual exposure, so the HDR burst " +
+                        "cannot run."
+                )
+                return
+            }
+
             val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             if (map == null) {
                 listener.onCameraError("The camera did not report its supported sizes.")
@@ -246,11 +281,16 @@ class CameraController(
             afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
             awbModes = characteristics.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES)
             blackPattern = characteristics.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
+            exposureRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            sensitivityRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
             whiteLevel = characteristics.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)
                 ?.toFloat() ?: 1023f
             arrangement = arrangementValue
+            latestExposureTimeNs = null
+            latestSensitivity = null
+            latestFrameDurationNs = null
 
-            // Max supported RAW resolution, with 4 buffers so the camera never stalls.
+            // Max supported RAW resolution, with 7 buffers for the 5-frame burst.
             val reader = ImageReader.newInstance(
                 rawSize.width,
                 rawSize.height,
@@ -356,7 +396,25 @@ class CameraController(
             if (awbModes?.contains(CaptureRequest.CONTROL_AWB_MODE_AUTO) == true) {
                 builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
             }
-            session.setRepeatingRequest(builder.build(), null, cameraHandler)
+            // Keep the latest preview exposure settings for the manual burst capture.
+            val previewCallback = object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                    s: CameraCaptureSession,
+                    request: CaptureRequest,
+                    result: TotalCaptureResult
+                ) {
+                    if (gen != generation) return
+                    val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                    if (exposure != null && exposure > 0L) latestExposureTimeNs = exposure
+                    val sensitivity = result.get(CaptureResult.SENSOR_SENSITIVITY)
+                    if (sensitivity != null && sensitivity > 0) latestSensitivity = sensitivity
+                    val frameDuration = result.get(CaptureResult.SENSOR_FRAME_DURATION)
+                    if (frameDuration != null && frameDuration > 0L) {
+                        latestFrameDurationNs = frameDuration
+                    }
+                }
+            }
+            session.setRepeatingRequest(builder.build(), previewCallback, cameraHandler)
             listener.onPreviewStarted(previewSize, sensorOrientation)
         } catch (e: Exception) {
             if (gen == generation) {
@@ -383,40 +441,58 @@ class CameraController(
             listener.onStillError("Camera permission is missing.")
             return
         }
+        // Manual exposure comes from the latest preview CaptureResult.
+        val baseExposure = latestExposureTimeNs
+        val baseSensitivity = latestSensitivity
+        if (baseExposure == null || baseExposure <= 0L || baseSensitivity == null || baseSensitivity <= 0) {
+            listener.onStillError("The camera is still preparing. Please wait a moment and try again.")
+            return
+        }
+        val sensitivityBounds = sensitivityRange
+        val sensitivity = if (sensitivityBounds != null) {
+            baseSensitivity.coerceIn(sensitivityBounds.lower, sensitivityBounds.upper)
+        } else {
+            baseSensitivity
+        }
+        val exposureMin = exposureRange?.lower ?: 1L
+        val exposureMax = exposureRange?.upper ?: Long.MAX_VALUE
+        val frameDuration = latestFrameDurationNs
         try {
-            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
-            builder.addTarget(reader.surface)
-            builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-            if (awbModes?.contains(CaptureRequest.CONTROL_AWB_MODE_AUTO) == true) {
-                builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-            }
-            // Turn off the phone maker's noise reduction and edge sharpening during capture.
-            if (noiseReductionModes?.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF) == true) {
-                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
-            }
-            if (edgeModes?.contains(CaptureRequest.EDGE_MODE_OFF) == true) {
-                builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+            val requests = ArrayList<CaptureRequest>(BURST_FRAMES)
+            for (factor in BURST_EV_FACTORS) {
+                val exposure = (baseExposure.toDouble() * factor).roundToLong()
+                    .coerceIn(exposureMin, exposureMax)
+                val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                builder.addTarget(reader.surface)
+                builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                // Manual exposure: same ISO for all 5 frames, shorter exposure for -1 and -2 EV.
+                builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure)
+                builder.set(CaptureRequest.SENSOR_SENSITIVITY, sensitivity)
+                if (frameDuration != null && frameDuration > 0L) {
+                    builder.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(frameDuration, exposure))
+                }
+                if (awbModes?.contains(CaptureRequest.CONTROL_AWB_MODE_AUTO) == true) {
+                    builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                }
+                // Turn off the phone maker's noise reduction and edge sharpening during capture.
+                if (noiseReductionModes?.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF) == true) {
+                    builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
+                }
+                if (edgeModes?.contains(CaptureRequest.EDGE_MODE_OFF) == true) {
+                    builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                }
+                requests.add(builder.build())
             }
             pendingRotation = jpegOrientation()
             synchronized(rawLock) {
+                clearBurstStateLocked()
                 stillInFlight = true
-                rawMatched = false
-                pendingImage = null
-                resultsByTimestamp.clear()
             }
             listener.onStillStarted()
             cameraHandler.removeCallbacks(captureTimeout)
             cameraHandler.postDelayed(captureTimeout, RAW_CAPTURE_TIMEOUT_MS)
-            session.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
-                override fun onCaptureFailed(
-                    s: CameraCaptureSession,
-                    request: CaptureRequest,
-                    failure: CaptureFailure
-                ) {
-                    failRaw(gen, "The RAW photo capture failed. Please try again.")
-                }
-
+            session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(
                     s: CameraCaptureSession,
                     request: CaptureRequest,
@@ -424,17 +500,29 @@ class CameraController(
                 ) {
                     onRawCaptureCompleted(gen, result)
                 }
+
+                override fun onCaptureFailed(
+                    s: CameraCaptureSession,
+                    request: CaptureRequest,
+                    failure: CaptureFailure
+                ) {
+                    failRaw(gen, "One of the RAW burst photos failed. Please try again.")
+                }
+
+                override fun onCaptureSequenceAborted(s: CameraCaptureSession, sequenceId: Int) {
+                    failRaw(gen, "The camera stopped the RAW burst. Please try again.")
+                }
             }, captureHandler)
         } catch (e: Exception) {
-            synchronized(rawLock) { stillInFlight = false }
+            synchronized(rawLock) { clearBurstStateLocked() }
             cameraHandler.removeCallbacks(captureTimeout)
-            listener.onStillError("The photo capture could not start: ${e.message}")
+            listener.onStillError("The HDR photo capture could not start: ${e.message}")
         }
     }
 
     /**
-     * Runs on the capture thread. Copies the RAW plane into native memory, closes the Image
-     * at once, and pairs the frame with its CaptureResult by SENSOR_TIMESTAMP.
+     * Runs on the capture thread. Copies the RAW plane into the next native slot, closes
+     * the Image at once, and pairs the frame with its CaptureResult by SENSOR_TIMESTAMP.
      */
     private fun onRawImageAvailable(gen: Int, reader: ImageReader) {
         val image: Image? = try {
@@ -443,12 +531,13 @@ class CameraController(
             null
         }
         if (image == null) {
-            failRaw(gen, "The RAW photo could not be read from the camera.")
+            failRaw(gen, "A RAW burst photo could not be read from the camera.")
             return
         }
         val timestamp = image.timestamp
         val width = image.width
         val height = image.height
+        var slot = -1
         var copied = false
         try {
             val plane = image.planes[0]
@@ -456,8 +545,12 @@ class CameraController(
             buffer.position(0)
             val processor = rawProcessor
             synchronized(rawLock) {
-                if (gen == generation && stillInFlight && processor != null) {
+                if (gen == generation && stillInFlight && !burstDispatched && processor != null &&
+                    imageCount < BURST_FRAMES && receivedImages.none { it.timestamp == timestamp }
+                ) {
+                    slot = imageCount
                     copied = processor.copyRaw(
+                        slot,
                         buffer,
                         width,
                         height,
@@ -472,94 +565,108 @@ class CameraController(
             image.close()
         }
         if (!copied) {
-            failRaw(gen, "The RAW photo could not be copied for processing.")
+            failRaw(gen, "A RAW burst photo could not be copied for processing.")
             return
         }
 
         var mismatch = false
         synchronized(rawLock) {
-            if (gen != generation || !stillInFlight) return
-            val result = resultsByTimestamp.remove(timestamp)
-            if (result != null) {
-                if (resultsByTimestamp.isNotEmpty()) {
-                    resultsByTimestamp.clear()
-                    mismatch = true
-                } else {
-                    pendingImage = null
-                    rawMatched = true
-                    startProcessingLocked(gen, RawImageData(timestamp, width, height), result)
-                }
-            } else if (resultsByTimestamp.isNotEmpty()) {
-                // A CaptureResult with a different timestamp is waiting: the camera data is
-                // inconsistent, so do not pair the wrong metadata with this frame.
-                resultsByTimestamp.clear()
-                mismatch = true
-            } else {
-                pendingImage = RawImageData(timestamp, width, height)
-            }
+            if (gen != generation || !stillInFlight || burstDispatched) return
+            imageCount++
+            receivedImages.add(RawImageData(timestamp, slot, width, height))
+            mismatch = matchLocked(gen)
         }
         if (mismatch) {
-            failRaw(gen, "The camera result did not match the RAW image. Please try again.")
+            failRaw(gen, "The camera burst frames did not match. Please try again.")
         }
     }
 
-    /** Runs on the capture thread. Matches the CaptureResult to the RAW frame by timestamp. */
+    /** Runs on the capture thread. Matches the CaptureResult to its RAW frame by timestamp. */
     private fun onRawCaptureCompleted(gen: Int, result: TotalCaptureResult) {
         if (gen != generation) return
         val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: -1L
         if (timestamp < 0L) {
-            failRaw(gen, "The camera did not report a timestamp for the RAW photo.")
+            failRaw(gen, "The camera did not report a timestamp for a RAW burst frame.")
             return
         }
         val data = extractResult(result)
+        if (data == null) {
+            failRaw(gen, "The camera did not report the exposure data for a RAW burst frame.")
+            return
+        }
         var mismatch = false
         synchronized(rawLock) {
-            if (gen != generation || !stillInFlight) return
-            val image = pendingImage
-            if (image != null) {
-                if (image.timestamp == timestamp) {
-                    pendingImage = null
-                    rawMatched = true
-                    startProcessingLocked(gen, image, data)
-                } else {
-                    pendingImage = null
-                    mismatch = true
-                }
-            } else if (resultsByTimestamp.isNotEmpty()) {
-                // More than one result for a single-frame capture: keep state clean.
-                resultsByTimestamp.clear()
+            if (gen != generation || !stillInFlight || burstDispatched) return
+            if (resultCount >= BURST_FRAMES || resultsByTimestamp.containsKey(timestamp)) {
                 mismatch = true
             } else {
+                resultCount++
                 resultsByTimestamp[timestamp] = data
+                mismatch = matchLocked(gen)
             }
         }
         if (mismatch) {
-            failRaw(gen, "The camera result did not match the RAW image. Please try again.")
+            failRaw(gen, "The camera burst frames did not match. Please try again.")
         }
     }
 
-    /** Must be called while holding rawLock. Dispatches the C++ pipeline to its thread. */
-    private fun startProcessingLocked(gen: Int, image: RawImageData, result: RawResultData) {
-        val processor = rawProcessor
-        if (processor == null) {
-            stillInFlight = false
-            listener.onStillError("The RAW processor is not ready.")
-            return
+    /**
+     * Must be called while holding rawLock. Pairs images and results by timestamp and, when
+     * all 5 frames are matched, dispatches the burst to the process thread in timestamp order.
+     * Returns true when the camera data is inconsistent.
+     */
+    private fun matchLocked(gen: Int): Boolean {
+        if (burstDispatched || gen != generation || !stillInFlight) return false
+        for (image in receivedImages) {
+            if (matchedFrames.any { it.timestamp == image.timestamp }) continue
+            val result = resultsByTimestamp.remove(image.timestamp) ?: continue
+            matchedFrames.add(MatchedFrame(image.timestamp, image, result))
         }
-        val spec = RawProcessSpec(
-            width = image.width,
-            height = image.height,
-            arrangement = arrangement,
-            black = result.black,
-            whiteLevel = whiteLevel,
-            gains = result.gains,
-            ccm = result.ccm,
-            rotationDegrees = pendingRotation
-        )
-        processHandler.post { runProcessing(gen, spec, processor) }
+        if (matchedFrames.size == BURST_FRAMES) {
+            if (imageCount != BURST_FRAMES || resultCount != BURST_FRAMES) return true
+            if (resultsByTimestamp.isNotEmpty()) return true
+            val ordered = matchedFrames.sortedBy { it.timestamp }
+            for (i in 1 until ordered.size) {
+                if (ordered[i].timestamp == ordered[i - 1].timestamp) return true
+            }
+            val width = ordered[0].image.width
+            val height = ordered[0].image.height
+            if (ordered.any { it.image.width != width || it.image.height != height }) return true
+            val processor = rawProcessor ?: return true
+            val frames = Array(BURST_FRAMES) { index ->
+                val frame = ordered[index]
+                BurstFrameSpec(
+                    slot = frame.image.slot,
+                    black = frame.result.black,
+                    whiteLevel = whiteLevel,
+                    exposureTimeNs = frame.result.exposureTimeNs
+                )
+            }
+            val reference = ordered[REFERENCE_INDEX]
+            val spec = BurstProcessSpec(
+                width = width,
+                height = height,
+                arrangement = arrangement,
+                frames = frames,
+                referenceIndex = REFERENCE_INDEX,
+                gains = reference.result.gains,
+                ccm = reference.result.ccm,
+                rotationDegrees = pendingRotation
+            )
+            burstDispatched = true
+            processHandler.post { runProcessing(gen, spec, processor) }
+            return false
+        }
+        if (imageCount == BURST_FRAMES && resultCount == BURST_FRAMES) {
+            // All frames arrived but some timestamps did not pair.
+            return true
+        }
+        return false
     }
 
-    private fun extractResult(result: TotalCaptureResult): RawResultData {
+    private fun extractResult(result: TotalCaptureResult): RawResultData? {
+        val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+        if (exposure == null || exposure <= 0L) return null
         val dynamicBlack = result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
         val black = if (dynamicBlack != null && dynamicBlack.size == 4) {
             floatArrayOf(dynamicBlack[0], dynamicBlack[1], dynamicBlack[2], dynamicBlack[3])
@@ -603,11 +710,11 @@ class CameraController(
                 0f
             }
         }
-        return RawResultData(black, gains, ccm)
+        return RawResultData(black, gains, ccm, exposure)
     }
 
-    /** Runs on the process thread: native pipeline, JPEG encode, MediaStore save. */
-    private fun runProcessing(gen: Int, spec: RawProcessSpec, processor: RawProcessor) {
+    /** Runs on the process thread: native burst pipeline, JPEG encode, MediaStore save. */
+    private fun runProcessing(gen: Int, spec: BurstProcessSpec, processor: RawProcessor) {
         val outcome: Result<String> = try {
             Result.success(saveJpegToMediaStore(processor.processToJpeg(spec)))
         } catch (e: SecurityException) {
@@ -615,7 +722,9 @@ class CameraController(
         } catch (e: IOException) {
             Result.failure(e)
         } catch (e: OutOfMemoryError) {
-            Result.failure(IllegalStateException("The phone ran out of memory while processing the RAW photo."))
+            Result.failure(
+                IllegalStateException("The phone ran out of memory while merging the RAW burst.")
+            )
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -623,7 +732,7 @@ class CameraController(
             synchronized(rawLock) {
                 if (gen == generation) {
                     stillInFlight = false
-                    rawMatched = false
+                    burstDispatched = false
                 }
             }
             outcome.fold(
@@ -633,15 +742,24 @@ class CameraController(
         }
     }
 
-    /** Marks the in-flight capture failed and reports the message once. */
+    /** Must be called while holding rawLock. Resets the burst state and frees native RAW buffers. */
+    private fun clearBurstStateLocked() {
+        stillInFlight = false
+        burstDispatched = false
+        imageCount = 0
+        resultCount = 0
+        receivedImages.clear()
+        resultsByTimestamp.clear()
+        matchedFrames.clear()
+        rawProcessor?.clearRaw()
+    }
+
+    /** Marks the in-flight burst failed and reports the message once. */
     private fun failRaw(gen: Int, message: String) {
         var report = false
         synchronized(rawLock) {
-            if (gen == generation && stillInFlight) {
-                stillInFlight = false
-                rawMatched = false
-                pendingImage = null
-                resultsByTimestamp.clear()
+            if (gen == generation && stillInFlight && !burstDispatched) {
+                clearBurstStateLocked()
                 report = true
             }
         }
@@ -696,18 +814,18 @@ class CameraController(
             is IOException ->
                 "Saving the photo to the gallery failed: ${error.message}"
             else ->
-                "Processing the RAW photo failed: ${error.message}"
+                "Processing the RAW burst failed: ${error.message}"
         }
     }
 
     private fun releaseInternal() {
         cameraHandler.removeCallbacks(captureTimeout)
         synchronized(rawLock) {
-            stillInFlight = false
-            rawMatched = false
-            pendingImage = null
-            resultsByTimestamp.clear()
+            clearBurstStateLocked()
         }
+        latestExposureTimeNs = null
+        latestSensitivity = null
+        latestFrameDurationNs = null
         try {
             captureSession?.close()
         } catch (ignored: Exception) {
@@ -763,11 +881,18 @@ class CameraController(
         maxOf(size.width, size.height).toFloat() / minOf(size.width, size.height).toFloat()
 
     companion object {
-        /** Number of RAW_SENSOR ImageReader buffers (the spec asks for maxImages >= 4). */
-        private const val RAW_MAX_IMAGES = 4
+        /** Number of RAW_SENSOR ImageReader buffers (the spec asks for maxImages >= 7). */
+        private const val RAW_MAX_IMAGES = 7
 
-        /** A single RAW capture that has not delivered image and result in this time failed. */
-        private const val RAW_CAPTURE_TIMEOUT_MS = 8000L
+        /** Burst frames in capture order: EV -2.0, -1.0, 0.0, 0.0, -1.0. */
+        private const val BURST_FRAMES = 5
+        private val BURST_EV_FACTORS = doubleArrayOf(0.25, 0.5, 1.0, 1.0, 0.5)
+
+        /** First 0.0 EV frame: the alignment and colour reference. */
+        private const val REFERENCE_INDEX = 2
+
+        /** A burst that has not delivered all 5 frames and results in this time failed. */
+        private const val RAW_CAPTURE_TIMEOUT_MS = 12000L
     }
 }
 
