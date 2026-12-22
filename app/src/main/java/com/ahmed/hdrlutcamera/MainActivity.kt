@@ -2,27 +2,30 @@ package com.ahmed.hdrlutcamera
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.net.Uri
 import android.opengl.GLSurfaceView
 import android.os.Bundle
 import android.provider.Settings
 import android.util.Size
 import android.view.Surface
-import android.app.AlertDialog
-import android.content.SharedPreferences
 import android.view.View
 import android.widget.ImageButton
 import android.widget.TextView
 import android.widget.Toast
 
 /**
- * Phase 3: live Camera2 viewfinder rendered with OpenGL ES 3.0 (filmic highlight roll-off +
+ * Live Camera2 viewfinder rendered with OpenGL ES 3.0 (filmic highlight roll-off +
  * 33x33x33 3D LUT), and a shutter button that takes a 5-frame RAW burst, merges it for HDR
  * in the C++17 pipeline (alignment, weighted merge, demosaic, white balance, CCM, same
- * roll-off + LUT) and saves a JPEG through MediaStore. Clear messages cover missing
- * permission, missing camera or missing RAW support.
+ * roll-off + LUT) and saves a JPEG through MediaStore.
+ *
+ * Phone camera controls: lens switch, torch, digital zoom (1x/2x/5x), rule-of-thirds grid
+ * and a settings dialog. Clear messages cover missing permission, missing camera or
+ * missing RAW support.
  */
 class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.Listener {
 
@@ -30,16 +33,27 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
     private lateinit var renderer: PreviewRenderer
     private lateinit var cameraController: CameraController
     private lateinit var messageView: TextView
+    private lateinit var gridView: GridOverlayView
+    private lateinit var flashButton: TextView
+    private lateinit var gridButton: TextView
+    private lateinit var flipButton: TextView
+    private lateinit var zoom1x: TextView
+    private lateinit var zoom2x: TextView
+    private lateinit var zoom5x: TextView
 
     private var previewSurface: Surface? = null
     private var cameraReady = false
     private var permissionRequested = false
+    private var flashOn = false
+    private var hasFlash = false
+    private var gridOn = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
         messageView = findViewById(R.id.message_text)
+        gridView = findViewById(R.id.grid_overlay)
         glView = findViewById(R.id.gl_surface)
         val lutLabel = findViewById<TextView>(R.id.lut_label)
         lutLabel.text = getString(R.string.lut_label_format, LUT_DISPLAY_NAME)
@@ -51,6 +65,10 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
             insets
         }
 
+        val prefs = getSharedPreferences(SETTINGS_PREFS, MODE_PRIVATE)
+        gridOn = prefs.getBoolean("grid_enabled", false)
+        gridView.visibility = if (gridOn) View.VISIBLE else View.GONE
+
         renderer = PreviewRenderer(this, LUT_ASSET_PATH, this)
         renderer.displayRotation = currentDisplayRotation()
         glView.setEGLContextClientVersion(3)
@@ -61,8 +79,26 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
         cameraController = CameraController(this, LUT_ASSET_PATH, this)
         val shutterButton = findViewById<ImageButton>(R.id.shutter_button)
         shutterButton.setOnClickListener { onShutterClicked() }
-        val settingsButton = findViewById<ImageButton>(R.id.settings_button)
-        settingsButton.setOnClickListener { showSettings() }
+
+        flashButton = findViewById(R.id.flash_button)
+        gridButton = findViewById(R.id.grid_button)
+        flipButton = findViewById(R.id.flip_button)
+        zoom1x = findViewById(R.id.zoom_1x)
+        zoom2x = findViewById(R.id.zoom_2x)
+        zoom5x = findViewById(R.id.zoom_5x)
+
+        flashButton.setOnClickListener { toggleTorch() }
+        gridButton.setOnClickListener { setGrid(!gridOn) }
+        flipButton.setOnClickListener { cameraController.switchCamera() }
+        findViewById<TextView>(R.id.settings_button).setOnClickListener { showSettings() }
+
+        zoom1x.setOnClickListener { selectZoom(1f) }
+        zoom2x.setOnClickListener { selectZoom(2f) }
+        zoom5x.setOnClickListener { selectZoom(5f) }
+
+        updateFlashUi()
+        updateGridUi()
+        updateZoomUi(1f)
     }
 
     override fun onResume() {
@@ -87,6 +123,8 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
     override fun onPause() {
         cameraReady = false
         previewSurface = null
+        flashOn = false
+        updateFlashUi()
         cameraController.close()
         glView.onPause()
         super.onPause()
@@ -126,6 +164,45 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
         } else {
             cameraController.takePicture()
         }
+    }
+
+    private fun toggleTorch() {
+        if (!hasFlash) {
+            Toast.makeText(this, R.string.flash_unavailable, Toast.LENGTH_SHORT).show()
+            return
+        }
+        flashOn = !flashOn
+        cameraController.setTorch(flashOn)
+        updateFlashUi()
+    }
+
+    private fun updateFlashUi() {
+        flashButton.isEnabled = hasFlash
+        flashButton.alpha = if (hasFlash) 1f else 0.35f
+        flashButton.setTextColor(if (flashOn) ACCENT_COLOR else Color.WHITE)
+    }
+
+    private fun setGrid(enabled: Boolean) {
+        gridOn = enabled
+        gridView.visibility = if (gridOn) View.VISIBLE else View.GONE
+        getSharedPreferences(SETTINGS_PREFS, MODE_PRIVATE).edit()
+            .putBoolean("grid_enabled", gridOn).apply()
+        updateGridUi()
+    }
+
+    private fun updateGridUi() {
+        gridButton.setTextColor(if (gridOn) ACCENT_COLOR else Color.WHITE)
+    }
+
+    private fun selectZoom(ratio: Float) {
+        cameraController.setZoom(ratio)
+        updateZoomUi(ratio)
+    }
+
+    private fun updateZoomUi(selected: Float) {
+        zoom1x.setTextColor(if (selected <= 1.1f) ACCENT_COLOR else Color.WHITE)
+        zoom2x.setTextColor(if (selected > 1.1f && selected < 3.5f) ACCENT_COLOR else Color.WHITE)
+        zoom5x.setTextColor(if (selected >= 3.5f) ACCENT_COLOR else Color.WHITE)
     }
 
     private fun requestCameraPermissionOrOpenSettings() {
@@ -215,15 +292,31 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
         }
     }
 
+    override fun onCameraActive(cameraLabel: String, lensFacing: Int, hasFlash: Boolean) {
+        runOnUiThread {
+            this.hasFlash = hasFlash
+            flashOn = false
+            updateFlashUi()
+            Toast.makeText(this, cameraLabel, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onCameraNotice(message: String) {
+        runOnUiThread {
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun showSettings() {
-        val prefs = getSharedPreferences("hdr_lut_settings", MODE_PRIVATE)
+        val prefs = getSharedPreferences(SETTINGS_PREFS, MODE_PRIVATE)
         val lutEnabled = prefs.getBoolean("lut_enabled", true)
         val items = arrayOf(
             "LUT: ${if (lutEnabled) "On" else "Off"}",
+            "Grid lines: ${if (gridOn) "On" else "Off"}",
             "Viewfinder: high resolution",
             "Capture: 5-frame HDR burst",
             "JPEG quality: 95",
-            "About: HDR LUT Camera v1.0"
+            "About: HDR LUT Camera v1.1"
         )
         AlertDialog.Builder(this)
             .setTitle("Settings")
@@ -233,6 +326,7 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
                         prefs.edit().putBoolean("lut_enabled", !lutEnabled).apply()
                         Toast.makeText(this, "LUT toggled. Restart app to apply.", Toast.LENGTH_SHORT).show()
                     }
+                    1 -> setGrid(!gridOn)
                     else -> Toast.makeText(this, "Option not yet wired.", Toast.LENGTH_SHORT).show()
                 }
             }
@@ -244,5 +338,7 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
         private const val REQUEST_CAMERA_PERMISSION = 100
         private const val LUT_ASSET_PATH = "luts/warm_natural_33.cube"
         private const val LUT_DISPLAY_NAME = "Warm Natural 33"
+        private const val SETTINGS_PREFS = "hdr_lut_settings"
+        private val ACCENT_COLOR = Color.rgb(255, 214, 10)
     }
 }

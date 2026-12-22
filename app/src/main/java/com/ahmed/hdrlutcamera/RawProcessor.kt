@@ -25,7 +25,8 @@ internal class BurstProcessSpec(
     val referenceIndex: Int,
     val gains: FloatArray,
     val ccm: FloatArray,
-    val rotationDegrees: Int
+    val rotationDegrees: Int,
+    val zoom: Float
 )
 
 /**
@@ -122,11 +123,26 @@ internal class RawProcessor {
         val bitmap = Bitmap.createBitmap(outWidth, outHeight, Bitmap.Config.ARGB_8888)
         try {
             bitmap.copyPixelsFromBuffer(pixels)
-            val stream = ByteArrayOutputStream(outWidth * outHeight / 4)
-            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, stream)) {
-                throw IllegalStateException("The JPEG encoder rejected the processed photo.")
+            val zoom = spec.zoom.coerceAtLeast(1f)
+            val result = if (zoom > 1.01f) {
+                val cropWidth = (outWidth / zoom).toInt().coerceAtLeast(2)
+                val cropHeight = (outHeight / zoom).toInt().coerceAtLeast(2)
+                val left = (outWidth - cropWidth) / 2
+                val top = (outHeight - cropHeight) / 2
+                val cropped = Bitmap.createBitmap(bitmap, left, top, cropWidth, cropHeight)
+                Bitmap.createScaledBitmap(cropped, outWidth, outHeight, true).also { cropped.recycle() }
+            } else {
+                bitmap
             }
-            return stream.toByteArray()
+            try {
+                val stream = ByteArrayOutputStream(outWidth * outHeight / 4)
+                if (!result.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, stream)) {
+                    throw IllegalStateException("The JPEG encoder rejected the processed photo.")
+                }
+                return stream.toByteArray()
+            } finally {
+                if (result !== bitmap) result.recycle()
+            }
         } finally {
             bitmap.recycle()
         }

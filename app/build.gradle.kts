@@ -102,8 +102,8 @@ android {
         applicationId = "com.ahmed.hdrlutcamera"
         minSdk = 28
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.0.0-phase3"
+        versionCode = 4
+        versionName = "1.1.0-pro"
 
         // Real phones: 64-bit and 32-bit ARM.
         ndk {
