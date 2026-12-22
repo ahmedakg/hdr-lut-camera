@@ -304,8 +304,7 @@ class PreviewRenderer(
         /** Highlights above this level roll off smoothly instead of clipping. */
         const val ROLLOFF_KNEE = 0.85f
 
-        private const val VERTEX_SHADER = """
-#version 300 es
+        private const val VERTEX_SHADER = """#version 300 es
 layout(location = 0) in vec4 aPosition;
 layout(location = 1) in vec4 aTexCoord;
 uniform mat4 uTexMatrix;
@@ -317,8 +316,7 @@ void main() {
 }
 """
 
-        private const val FRAGMENT_SHADER = """
-#version 300 es
+        private const val FRAGMENT_SHADER = """#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
 
