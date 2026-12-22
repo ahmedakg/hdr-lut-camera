@@ -320,8 +320,8 @@ void main() {
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
 
-uniform samplerExternalOES uTexture;
-uniform sampler3D uLut;
+uniform highp samplerExternalOES uTexture;
+uniform highp sampler3D uLut;
 uniform float uLutSize;
 uniform float uLutEnabled;
 uniform float uRolloffKnee;
