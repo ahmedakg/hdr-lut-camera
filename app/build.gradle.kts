@@ -96,13 +96,26 @@ tasks.named("preBuild") {
 android {
     namespace = "com.ahmed.hdrlutcamera"
     compileSdk = 35
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         applicationId = "com.ahmed.hdrlutcamera"
         minSdk = 28
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-phase1"
+        versionCode = 2
+        versionName = "0.2.0-phase2"
+
+        // Real phones: 64-bit and 32-bit ARM.
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     buildTypes {
@@ -129,7 +142,7 @@ android {
     }
 }
 
-// Phase 1 uses only the Android framework and the Kotlin standard library.
-// No third-party dependencies are needed.
+// Phase 2 uses only the Android framework, the Kotlin standard library and the C++17
+// standard library (NDK). No third-party dependencies are needed.
 dependencies {
 }
