@@ -4,25 +4,38 @@ import android.graphics.Bitmap
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 
-/** Inputs for one RAW frame after reading the Camera2 result and characteristics. */
-internal class RawProcessSpec(
+/** One RAW frame of the burst after reading its CaptureResult. */
+internal class BurstFrameSpec(
+    val slot: Int,
+    val black: FloatArray,
+    val whiteLevel: Float,
+    val exposureTimeNs: Long
+)
+
+/**
+ * Inputs for the 5-frame burst. [frames] are in capture order (EV -2.0, -1.0, 0.0, 0.0,
+ * -1.0); frame [referenceIndex] (the first 0.0 EV frame) is the alignment and colour
+ * reference, so [gains] and [ccm] come from it.
+ */
+internal class BurstProcessSpec(
     val width: Int,
     val height: Int,
     val arrangement: Int,
-    val black: FloatArray,
-    val whiteLevel: Float,
+    val frames: Array<BurstFrameSpec>,
+    val referenceIndex: Int,
     val gains: FloatArray,
     val ccm: FloatArray,
     val rotationDegrees: Int
 )
 
 /**
- * Kotlin side of the C++17 RAW pipeline.
+ * Kotlin side of the C++17 RAW burst pipeline.
  *
- * The RAW plane is copied into native memory right after the Image is acquired, so the
- * Image can be closed at once. Processing runs on a worker thread and returns JPEG bytes:
- * black level -> white level -> white balance -> all-arrangement bilinear demosaic ->
- * CCM to linear sRGB -> sRGB encoding -> filmic roll-off -> 33x33x33 3D LUT.
+ * Each RAW plane is copied into its own native slot right after the Image is acquired,
+ * so the Image can be closed at once. Processing runs on a worker thread and returns
+ * JPEG bytes: 2x2 Bayer tile block-match alignment to the 0.0 EV reference ->
+ * exposure-normalised weighted merge -> bilinear demosaic -> WB gains -> CCM to linear
+ * sRGB -> sRGB encoding -> filmic roll-off -> 33x33x33 3D LUT.
  */
 internal class RawProcessor {
 
@@ -38,8 +51,9 @@ internal class RawProcessor {
         if (!ok) throw IllegalStateException("The 3D LUT could not be loaded into the RAW pipeline.")
     }
 
-    /** Copies the RAW plane from the Image into native memory. Call before Image.close(). */
+    /** Copies the RAW plane from the Image into native slot [slot]. Call before Image.close(). */
     fun copyRaw(
+        slot: Int,
         buffer: ByteBuffer,
         width: Int,
         height: Int,
@@ -47,9 +61,18 @@ internal class RawProcessor {
         pixelStride: Int
     ): Boolean {
         return try {
-            native.copyRaw(buffer, width, height, rowStride, pixelStride)
+            native.copyRaw(slot, buffer, width, height, rowStride, pixelStride)
         } catch (e: Throwable) {
             false
+        }
+    }
+
+    /** Frees the native RAW frame buffers. */
+    fun clearRaw() {
+        try {
+            native.clearRaw()
+        } catch (ignored: Throwable) {
+            // Nothing to free.
         }
     }
 
@@ -61,22 +84,39 @@ internal class RawProcessor {
         }
     }
 
-    /** Runs the pipeline and JPEG encoding. Call from a worker thread, not the UI thread. */
-    fun processToJpeg(spec: RawProcessSpec): ByteArray {
+    /** Runs the burst pipeline and JPEG encoding. Call from a worker thread, not the UI thread. */
+    fun processToJpeg(spec: BurstProcessSpec): ByteArray {
+        if (spec.frames.size != BURST_FRAMES) {
+            throw IllegalStateException("The RAW burst must have exactly $BURST_FRAMES frames.")
+        }
         val rotated = spec.rotationDegrees == 90 || spec.rotationDegrees == 270
         val outWidth = if (rotated) spec.height else spec.width
         val outHeight = if (rotated) spec.width else spec.height
+
+        val slots = IntArray(BURST_FRAMES) { spec.frames[it].slot }
+        val black = FloatArray(BURST_FRAMES * 4)
+        val white = FloatArray(BURST_FRAMES)
+        val exposure = LongArray(BURST_FRAMES)
+        for (k in 0 until BURST_FRAMES) {
+            val frame = spec.frames[k]
+            for (role in 0 until 4) {
+                black[k * 4 + role] = frame.black[role]
+            }
+            white[k] = frame.whiteLevel
+            exposure[k] = frame.exposureTimeNs
+        }
+
         val pixels = ByteBuffer.allocateDirect(outWidth * outHeight * 4)
         pixels.position(0)
-        val ok = native.process(
+        val ok = native.processBurst(
             spec.width, spec.height, spec.arrangement,
-            spec.black[0], spec.black[1], spec.black[2], spec.black[3],
-            spec.whiteLevel,
-            spec.gains[0], spec.gains[1], spec.gains[2], spec.gains[3],
-            spec.ccm, spec.rotationDegrees,
+            slots, black, white, exposure, spec.referenceIndex,
+            spec.gains, spec.ccm, spec.rotationDegrees,
             outWidth, outHeight, pixels
         )
-        if (!ok) throw IllegalStateException("The native RAW pipeline could not process this photo.")
+        // The RAW frames are no longer needed; free the native buffers before JPEG encoding.
+        native.clearRaw()
+        if (!ok) throw IllegalStateException("The native RAW pipeline could not process this burst.")
         pixels.position(0)
 
         val bitmap = Bitmap.createBitmap(outWidth, outHeight, Bitmap.Config.ARGB_8888)
@@ -93,6 +133,7 @@ internal class RawProcessor {
     }
 
     companion object {
+        const val BURST_FRAMES = 5
         const val JPEG_QUALITY = 95
     }
 }
@@ -114,6 +155,7 @@ private class NativeRawProcessor : AutoCloseable {
 
     @Synchronized
     fun copyRaw(
+        slot: Int,
         buffer: ByteBuffer,
         width: Int,
         height: Int,
@@ -121,36 +163,37 @@ private class NativeRawProcessor : AutoCloseable {
         pixelStride: Int
     ): Boolean {
         if (handle == 0L || !buffer.isDirect) return false
-        return nativeCopyRaw(handle, buffer, width, height, rowStride, pixelStride)
+        return nativeCopyRaw(handle, slot, buffer, width, height, rowStride, pixelStride)
     }
 
     @Synchronized
-    fun process(
+    fun processBurst(
         width: Int,
         height: Int,
         arrangement: Int,
-        blackR: Float,
-        blackGr: Float,
-        blackGb: Float,
-        blackB: Float,
-        whiteLevel: Float,
-        gainR: Float,
-        gainGr: Float,
-        gainGb: Float,
-        gainB: Float,
+        slots: IntArray,
+        black: FloatArray,
+        white: FloatArray,
+        exposure: LongArray,
+        referenceIndex: Int,
+        gains: FloatArray,
         ccm: FloatArray,
         rotationDegrees: Int,
         outWidth: Int,
         outHeight: Int,
         outBuffer: ByteBuffer
     ): Boolean {
-        if (handle == 0L || !outBuffer.isDirect || ccm.size != 9) return false
-        return nativeProcess(
+        if (handle == 0L || !outBuffer.isDirect) return false
+        return nativeProcessBurst(
             handle, width, height, arrangement,
-            blackR, blackGr, blackGb, blackB, whiteLevel,
-            gainR, gainGr, gainGb, gainB,
-            ccm, rotationDegrees, outWidth, outHeight, outBuffer
+            slots, black, white, exposure, referenceIndex,
+            gains, ccm, rotationDegrees, outWidth, outHeight, outBuffer
         )
+    }
+
+    @Synchronized
+    fun clearRaw() {
+        if (handle != 0L) nativeClearRaw(handle)
     }
 
     @Synchronized
@@ -166,6 +209,7 @@ private class NativeRawProcessor : AutoCloseable {
     private external fun nativeSetLut(handle: Long, data: FloatArray, size: Int): Boolean
     private external fun nativeCopyRaw(
         handle: Long,
+        slot: Int,
         buffer: ByteBuffer,
         width: Int,
         height: Int,
@@ -173,20 +217,19 @@ private class NativeRawProcessor : AutoCloseable {
         pixelStride: Int
     ): Boolean
 
-    private external fun nativeProcess(
+    private external fun nativeClearRaw(handle: Long)
+
+    private external fun nativeProcessBurst(
         handle: Long,
         width: Int,
         height: Int,
         arrangement: Int,
-        blackR: Float,
-        blackGr: Float,
-        blackGb: Float,
-        blackB: Float,
-        whiteLevel: Float,
-        gainR: Float,
-        gainGr: Float,
-        gainGb: Float,
-        gainB: Float,
+        slots: IntArray,
+        black: FloatArray,
+        white: FloatArray,
+        exposure: LongArray,
+        referenceIndex: Int,
+        gains: FloatArray,
         ccm: FloatArray,
         rotationDegrees: Int,
         outWidth: Int,

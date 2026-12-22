@@ -53,20 +53,20 @@ Java_com_ahmed_hdrlutcamera_NativeRawProcessor_nativeSetLut(JNIEnv* env, jobject
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_ahmed_hdrlutcamera_NativeRawProcessor_nativeCopyRaw(JNIEnv* env, jobject /*thiz*/,
-                                                             jlong handle, jobject buffer,
-                                                             jint width, jint height,
+                                                             jlong handle, jint slot,
+                                                             jobject buffer, jint width, jint height,
                                                              jint rowStride, jint pixelStride) {
     hdr::RawPipeline* pipeline = toPipeline(handle);
     if (pipeline == nullptr || buffer == nullptr) return JNI_FALSE;
-    if (env->GetDirectBufferAddress(buffer) == nullptr) return JNI_FALSE;
     const uint8_t* source = static_cast<const uint8_t*>(env->GetDirectBufferAddress(buffer));
+    if (source == nullptr) return JNI_FALSE;
     const jlong capacity = env->GetDirectBufferCapacity(buffer);
     if (capacity <= 0) return JNI_FALSE;
 
     try {
-        return pipeline->copyRaw(source, static_cast<size_t>(capacity), static_cast<int>(width),
-                                 static_cast<int>(height), static_cast<int>(rowStride),
-                                 static_cast<int>(pixelStride))
+        return pipeline->copyRaw(static_cast<int>(slot), source, static_cast<size_t>(capacity),
+                                 static_cast<int>(width), static_cast<int>(height),
+                                 static_cast<int>(rowStride), static_cast<int>(pixelStride))
                    ? JNI_TRUE
                    : JNI_FALSE;
     } catch (...) {
@@ -74,15 +74,32 @@ Java_com_ahmed_hdrlutcamera_NativeRawProcessor_nativeCopyRaw(JNIEnv* env, jobjec
     }
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_ahmed_hdrlutcamera_NativeRawProcessor_nativeClearRaw(JNIEnv* /*env*/, jobject /*thiz*/,
+                                                              jlong handle) {
+    hdr::RawPipeline* pipeline = toPipeline(handle);
+    if (pipeline != nullptr) pipeline->clearRaw();
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_ahmed_hdrlutcamera_NativeRawProcessor_nativeProcess(
+Java_com_ahmed_hdrlutcamera_NativeRawProcessor_nativeProcessBurst(
     JNIEnv* env, jobject /*thiz*/, jlong handle, jint width, jint height, jint arrangement,
-    jfloat blackR, jfloat blackGr, jfloat blackGb, jfloat blackB, jfloat whiteLevel, jfloat gainR,
-    jfloat gainGr, jfloat gainGb, jfloat gainB, jfloatArray ccmArray, jint rotationDegrees,
+    jintArray slotsArray, jfloatArray blackArray, jfloatArray whiteArray, jlongArray exposureArray,
+    jint referenceIndex, jfloatArray gainArray, jfloatArray ccmArray, jint rotationDegrees,
     jint outWidth, jint outHeight, jobject outBuffer) {
     hdr::RawPipeline* pipeline = toPipeline(handle);
-    if (pipeline == nullptr || ccmArray == nullptr || outBuffer == nullptr) return JNI_FALSE;
+    if (pipeline == nullptr || slotsArray == nullptr || blackArray == nullptr ||
+        whiteArray == nullptr || exposureArray == nullptr || gainArray == nullptr ||
+        ccmArray == nullptr || outBuffer == nullptr) {
+        return JNI_FALSE;
+    }
+    if (env->GetArrayLength(slotsArray) != hdr::kBurstFrames) return JNI_FALSE;
+    if (env->GetArrayLength(blackArray) != hdr::kBurstFrames * 4) return JNI_FALSE;
+    if (env->GetArrayLength(whiteArray) != hdr::kBurstFrames) return JNI_FALSE;
+    if (env->GetArrayLength(exposureArray) != hdr::kBurstFrames) return JNI_FALSE;
+    if (env->GetArrayLength(gainArray) != 4) return JNI_FALSE;
     if (env->GetArrayLength(ccmArray) != 9) return JNI_FALSE;
+    if (referenceIndex != hdr::kReferenceIndex) return JNI_FALSE;
     if (env->GetDirectBufferAddress(outBuffer) == nullptr) return JNI_FALSE;
     if (outWidth <= 0 || outHeight <= 0) return JNI_FALSE;
 
@@ -91,36 +108,51 @@ Java_com_ahmed_hdrlutcamera_NativeRawProcessor_nativeProcess(
     const jlong needed = static_cast<jlong>(outWidth) * static_cast<jlong>(outHeight) * 4;
     if (capacity < needed) return JNI_FALSE;
 
-    hdr::RawParams params;
+    hdr::BurstParams params;
     params.width = static_cast<int>(width);
     params.height = static_cast<int>(height);
     params.arrangement = static_cast<int>(arrangement);
-    params.black[0] = static_cast<float>(blackR);
-    params.black[1] = static_cast<float>(blackGr);
-    params.black[2] = static_cast<float>(blackGb);
-    params.black[3] = static_cast<float>(blackB);
-    params.whiteLevel = static_cast<float>(whiteLevel);
-    params.gain[0] = static_cast<float>(gainR);
-    params.gain[1] = static_cast<float>(gainGr);
-    params.gain[2] = static_cast<float>(gainGb);
-    params.gain[3] = static_cast<float>(gainB);
     params.rotationDegrees = static_cast<int>(rotationDegrees);
 
     jboolean result = JNI_FALSE;
-    jfloat* elements = env->GetFloatArrayElements(ccmArray, nullptr);
-    if (elements != nullptr) {
-        for (int i = 0; i < 9; ++i) {
-            params.ccm[i] = static_cast<float>(elements[i]);
+    jint* slots = env->GetIntArrayElements(slotsArray, nullptr);
+    jfloat* black = env->GetFloatArrayElements(blackArray, nullptr);
+    jfloat* white = env->GetFloatArrayElements(whiteArray, nullptr);
+    jlong* exposure = env->GetLongArrayElements(exposureArray, nullptr);
+    jfloat* gain = env->GetFloatArrayElements(gainArray, nullptr);
+    jfloat* ccm = env->GetFloatArrayElements(ccmArray, nullptr);
+
+    if (slots != nullptr && black != nullptr && white != nullptr && exposure != nullptr &&
+        gain != nullptr && ccm != nullptr) {
+        for (int k = 0; k < hdr::kBurstFrames; ++k) {
+            params.frames[k].slot = static_cast<int>(slots[k]);
+            for (int role = 0; role < 4; ++role) {
+                params.frames[k].black[role] = static_cast<float>(black[k * 4 + role]);
+            }
+            params.frames[k].whiteLevel = static_cast<float>(white[k]);
+            params.frames[k].exposureTimeNs = static_cast<int64_t>(exposure[k]);
         }
-        env->ReleaseFloatArrayElements(ccmArray, elements, JNI_ABORT);
+        for (int role = 0; role < 4; ++role) {
+            params.gain[role] = static_cast<float>(gain[role]);
+        }
+        for (int i = 0; i < 9; ++i) {
+            params.ccm[i] = static_cast<float>(ccm[i]);
+        }
         try {
-            result = pipeline->process(params, static_cast<int>(outWidth), static_cast<int>(outHeight),
-                                       destination)
+            result = pipeline->processBurst(params, static_cast<int>(outWidth),
+                                            static_cast<int>(outHeight), destination)
                          ? JNI_TRUE
                          : JNI_FALSE;
         } catch (...) {
             result = JNI_FALSE;
         }
     }
+
+    if (slots != nullptr) env->ReleaseIntArrayElements(slotsArray, slots, JNI_ABORT);
+    if (black != nullptr) env->ReleaseFloatArrayElements(blackArray, black, JNI_ABORT);
+    if (white != nullptr) env->ReleaseFloatArrayElements(whiteArray, white, JNI_ABORT);
+    if (exposure != nullptr) env->ReleaseLongArrayElements(exposureArray, exposure, JNI_ABORT);
+    if (gain != nullptr) env->ReleaseFloatArrayElements(gainArray, gain, JNI_ABORT);
+    if (ccm != nullptr) env->ReleaseFloatArrayElements(ccmArray, ccm, JNI_ABORT);
     return result;
 }

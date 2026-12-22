@@ -102,8 +102,8 @@ android {
         applicationId = "com.ahmed.hdrlutcamera"
         minSdk = 28
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0-phase2"
+        versionCode = 3
+        versionName = "1.0.0-phase3"
 
         // Real phones: 64-bit and 32-bit ARM.
         ndk {
@@ -142,7 +142,7 @@ android {
     }
 }
 
-// Phase 2 uses only the Android framework, the Kotlin standard library and the C++17
+// Phase 3 uses only the Android framework, the Kotlin standard library and the C++17
 // standard library (NDK). No third-party dependencies are needed.
 dependencies {
 }

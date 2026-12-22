@@ -6,6 +6,6 @@
     <string name="permission_needed">Camera permission is needed to show the viewfinder. Tap the round button to allow it.</string>
     <string name="permission_blocked">Camera permission is blocked. Tap the round button to open phone Settings, then allow Camera for this app.</string>
     <string name="camera_not_ready">The camera is not ready yet. Please wait a moment.</string>
-    <string name="still_saving">Saving photo…</string>
+    <string name="still_saving">Capturing 5 RAW frames and merging HDR…</string>
     <string name="still_saved">Saved HDR LUT photo to the gallery.</string>
 </resources>
