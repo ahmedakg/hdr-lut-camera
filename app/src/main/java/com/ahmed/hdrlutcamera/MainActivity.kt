@@ -16,9 +16,10 @@ import android.widget.TextView
 import android.widget.Toast
 
 /**
- * Phase 1: live Camera2 viewfinder rendered with OpenGL ES 3.0 (filmic highlight roll-off +
- * 33x33x33 3D LUT), a shutter button that saves a normal camera JPEG through MediaStore, and
- * clear messages for missing permission, missing camera or missing RAW support.
+ * Phase 2: live Camera2 viewfinder rendered with OpenGL ES 3.0 (filmic highlight roll-off +
+ * 33x33x33 3D LUT), and a shutter button that takes one RAW frame, runs it through the C++17
+ * linear pipeline (demosaic, white balance, CCM, same roll-off + LUT) and saves a JPEG through
+ * MediaStore. Clear messages cover missing permission, missing camera or missing RAW support.
  */
 class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.Listener {
 
@@ -54,7 +55,7 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
         glView.setRenderer(renderer)
         glView.renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
 
-        cameraController = CameraController(this, this)
+        cameraController = CameraController(this, LUT_ASSET_PATH, this)
         val shutterButton = findViewById<ImageButton>(R.id.shutter_button)
         shutterButton.setOnClickListener { onShutterClicked() }
     }
