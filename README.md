@@ -28,9 +28,8 @@ hdr-lut-camera/
 ├── settings.gradle.kts
 ├── build.gradle.kts
 ├── gradle.properties
-├── gradlew / gradlew.bat
+├── gradlew / gradlew.bat          (small launcher: downloads Gradle 8.9 on first use)
 ├── gradle/wrapper/
-│   ├── gradle-wrapper.jar
 │   └── gradle-wrapper.properties
 ├── tools/
 │   └── generate_lut.py
@@ -91,6 +90,12 @@ export ANDROID_HOME=/path/to/android-sdk
 ./gradlew assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
+
+On Windows use `gradlew.bat assembleDebug`. The `gradlew` / `gradlew.bat` launcher scripts
+download Gradle 8.9 on first use (`gradlew` needs `curl` or `wget`, plus `unzip`; `gradlew.bat`
+uses PowerShell). Android Studio reads `gradle/wrapper/gradle-wrapper.properties` and downloads
+the same version by itself. If you already have Gradle 8.9 installed, `gradle assembleDebug`
+works too.
 
 The APK is written to `app/build/outputs/apk/debug/app-debug.apk`. The build creates the LUT
 asset itself, so a fresh clone builds with no extra step.
