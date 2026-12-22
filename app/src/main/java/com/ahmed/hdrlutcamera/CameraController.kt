@@ -6,6 +6,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.ImageFormat
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
@@ -64,6 +65,8 @@ class CameraController(
         fun onStillStarted()
         fun onStillSaved(uri: String)
         fun onStillError(message: String)
+        fun onCameraActive(cameraLabel: String, lensFacing: Int, hasFlash: Boolean)
+        fun onCameraNotice(message: String)
     }
 
     private val cameraThread = HandlerThread("CameraThread").apply { start() }
@@ -101,6 +104,20 @@ class CameraController(
     private var rawProcessor: RawProcessor? = null
     @Volatile
     private var pendingRotation = 0
+    @Volatile
+    private var zoomRatio = 1f
+    @Volatile
+    private var torchEnabled = false
+
+    // Camera switching and preview request state (camera thread only).
+    private var usableCameraIds: List<String> = emptyList()
+    private var cameraIndex = 0
+    private var activeArray: Rect? = null
+    private var maxZoomRatio = 1f
+    private var hasFlashUnit = false
+    private var previewRequestBuilder: CaptureRequest.Builder? = null
+    private var previewCaptureCallback: CameraCaptureSession.CaptureCallback? = null
+    private var lastPreviewTarget: Surface? = null
 
     private val executor = Executor { command -> cameraHandler.post(command) }
 
@@ -144,6 +161,7 @@ class CameraController(
 
     /** Opens the camera and starts the preview into [previewTarget]. Safe to call repeatedly. */
     fun open(previewTarget: Surface) {
+        lastPreviewTarget = previewTarget
         cameraHandler.post {
             val gen = ++generation
             releaseInternal()
@@ -162,6 +180,27 @@ class CameraController(
     /** Takes one 5-frame RAW burst, merges it in C++ and saves the JPEG to MediaStore. */
     fun takePicture() {
         cameraHandler.post { takePictureInternal() }
+    }
+
+    /** Switches to the next camera lens that supports HDR RAW capture. */
+    fun switchCamera() {
+        cameraHandler.post { switchCameraInternal() }
+    }
+
+    /** Sets the digital zoom for the viewfinder and the next HDR photo. */
+    fun setZoom(ratio: Float) {
+        cameraHandler.post {
+            zoomRatio = ratio.coerceIn(1f, maxZoomRatio)
+            applyPreviewRequest()
+        }
+    }
+
+    /** Turns the continuous light (torch) on or off for the current back camera. */
+    fun setTorch(enabled: Boolean) {
+        cameraHandler.post {
+            torchEnabled = enabled && hasFlashUnit
+            applyPreviewRequest()
+        }
     }
 
     /** Releases everything and stops the worker threads. Call from Activity.onDestroy(). */
@@ -199,11 +238,26 @@ class CameraController(
                 listener.onCameraError("No camera was found on this device.")
                 return
             }
-            val backId = ids.firstOrNull {
-                manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) ==
-                    CameraCharacteristics.LENS_FACING_BACK
+            // Only cameras with RAW and manual exposure can run the HDR burst.
+            val usable = ids.filter { id ->
+                val caps = manager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+                caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) &&
+                    caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
             }
-            val cameraId = backId ?: ids[0]
+            if (usable.isNotEmpty()) {
+                usableCameraIds = usable
+                if (cameraIndex !in usable.indices) cameraIndex = 0
+            }
+            val cameraId = if (usableCameraIds.isNotEmpty() && cameraIndex in usableCameraIds.indices) {
+                usableCameraIds[cameraIndex]
+            } else {
+                val backId = ids.firstOrNull {
+                    manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) ==
+                        CameraCharacteristics.LENS_FACING_BACK
+                }
+                backId ?: ids[0]
+            }
             val characteristics = manager.getCameraCharacteristics(cameraId)
 
             val capabilities = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
@@ -289,6 +343,13 @@ class CameraController(
             latestExposureTimeNs = null
             latestSensitivity = null
             latestFrameDurationNs = null
+            activeArray = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            maxZoomRatio = (characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
+                ?: 1f).coerceAtLeast(1f)
+            zoomRatio = zoomRatio.coerceIn(1f, maxZoomRatio)
+            hasFlashUnit = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true &&
+                lensFacing == CameraCharacteristics.LENS_FACING_BACK
+            torchEnabled = false
 
             // Max supported RAW resolution, with 7 buffers for the 5-frame burst.
             val reader = ImageReader.newInstance(
@@ -414,13 +475,76 @@ class CameraController(
                     }
                 }
             }
-            session.setRepeatingRequest(builder.build(), previewCallback, cameraHandler)
+            previewRequestBuilder = builder
+            previewCaptureCallback = previewCallback
+            applyPreviewRequest()
+            val facingName = if (lensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
+                "Front"
+            } else {
+                "Back"
+            }
+            val label = if (usableCameraIds.size > 1) {
+                "$facingName camera ${cameraIndex + 1} of ${usableCameraIds.size}"
+            } else {
+                "$facingName camera"
+            }
+            listener.onCameraActive(label, lensFacing, hasFlashUnit)
             listener.onPreviewStarted(previewSize, sensorOrientation)
         } catch (e: Exception) {
             if (gen == generation) {
                 listener.onCameraError("The camera preview could not start: ${e.message}")
             }
         }
+    }
+
+    /** Re-sends the preview request with the current zoom crop and torch state. */
+    private fun applyPreviewRequest() {
+        val session = captureSession ?: return
+        val builder = previewRequestBuilder ?: return
+        val callback = previewCaptureCallback ?: return
+        try {
+            cropRegion()?.let { builder.set(CaptureRequest.SCALER_CROP_REGION, it) }
+            if (hasFlashUnit) {
+                builder.set(
+                    CaptureRequest.FLASH_MODE,
+                    if (torchEnabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
+                )
+            }
+            session.setRepeatingRequest(builder.build(), callback, cameraHandler)
+        } catch (e: Exception) {
+            // The next preview frame or capture attempt will report any real failure.
+        }
+    }
+
+    /** Centre crop of the active array for the current zoom ratio. */
+    private fun cropRegion(): Rect? {
+        val active = activeArray ?: return null
+        val width = active.width()
+        val height = active.height()
+        if (width <= 0 || height <= 0) return null
+        val zoom = zoomRatio.coerceIn(1f, maxZoomRatio)
+        val cropWidth = (width / zoom).toInt().coerceAtLeast(2)
+        val cropHeight = (height / zoom).toInt().coerceAtLeast(2)
+        val left = active.left + (width - cropWidth) / 2
+        val top = active.top + (height - cropHeight) / 2
+        return Rect(left, top, left + cropWidth, top + cropHeight)
+    }
+
+    /** Cycles to the next RAW-capable camera. Runs on the camera thread. */
+    private fun switchCameraInternal() {
+        val target = lastPreviewTarget
+        if (target == null || !target.isValid) {
+            listener.onCameraNotice("The preview is not ready yet.")
+            return
+        }
+        if (usableCameraIds.size <= 1) {
+            listener.onCameraNotice("This phone has only one HDR camera.")
+            return
+        }
+        cameraIndex = (cameraIndex + 1) % usableCameraIds.size
+        val gen = ++generation
+        releaseInternal()
+        openCamera(gen, target)
     }
 
     private fun takePictureInternal() {
@@ -469,6 +593,10 @@ class CameraController(
                 builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
                 builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure)
                 builder.set(CaptureRequest.SENSOR_SENSITIVITY, sensitivity)
+                cropRegion()?.let { builder.set(CaptureRequest.SCALER_CROP_REGION, it) }
+                if (hasFlashUnit && torchEnabled) {
+                    builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
+                }
                 if (frameDuration != null && frameDuration > 0L) {
                     builder.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(frameDuration, exposure))
                 }
@@ -651,7 +779,8 @@ class CameraController(
                 referenceIndex = REFERENCE_INDEX,
                 gains = reference.result.gains,
                 ccm = reference.result.ccm,
-                rotationDegrees = pendingRotation
+                rotationDegrees = pendingRotation,
+                zoom = zoomRatio
             )
             burstDispatched = true
             processHandler.post { runProcessing(gen, spec, processor) }
@@ -826,6 +955,9 @@ class CameraController(
         latestExposureTimeNs = null
         latestSensitivity = null
         latestFrameDurationNs = null
+        torchEnabled = false
+        previewRequestBuilder = null
+        previewCaptureCallback = null
         try {
             captureSession?.close()
         } catch (ignored: Exception) {
