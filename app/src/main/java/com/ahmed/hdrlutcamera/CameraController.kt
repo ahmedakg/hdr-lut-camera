@@ -22,10 +22,13 @@ import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
 import android.media.ImageReader
+import android.media.MediaRecorder
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.util.Range
 import android.util.Size
@@ -62,12 +65,18 @@ class CameraController(
     interface Listener {
         fun onPreviewStarted(previewSize: Size, sensorOrientation: Int)
         fun onCameraError(message: String)
-        fun onStillStarted()
-        fun onStillSaved(uri: String)
+        fun onStillStarted(fastMode: Boolean)
+        fun onStillSaved(uri: String, fastMode: Boolean)
         fun onStillError(message: String)
-        fun onCameraActive(cameraLabel: String, lensFacing: Int, hasFlash: Boolean)
+        fun onCameraActive(cameraLabel: String, lensFacing: Int, hasFlash: Boolean, torchOn: Boolean)
         fun onCameraNotice(message: String)
+        fun onRecordingStarted()
+        fun onRecordingStopped(uri: String)
+        fun onRecordingError(message: String)
     }
+
+    /** Fast photo mode: one JPEG from the camera. HDR mode: the 5-frame RAW burst. */
+    private enum class CaptureMode { HDR, FAST }
 
     private val cameraThread = HandlerThread("CameraThread").apply { start() }
     private val cameraHandler = Handler(cameraThread.looper)
@@ -82,6 +91,7 @@ class CameraController(
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var rawReader: ImageReader? = null
+    private var jpegReader: ImageReader? = null
     private var sensorOrientation = 90
     private var lensFacing = CameraCharacteristics.LENS_FACING_BACK
     private var noiseReductionModes: IntArray? = null
@@ -119,12 +129,23 @@ class CameraController(
     private var previewCaptureCallback: CameraCaptureSession.CaptureCallback? = null
     private var lastPreviewTarget: Surface? = null
 
+    // Photo / video mode state (camera thread only).
+    private var captureMode = CaptureMode.HDR
+    private var videoMode = false
+    private var recording = false
+    private var mediaRecorder: MediaRecorder? = null
+    private var videoUri: Uri? = null
+    private var videoPfd: ParcelFileDescriptor? = null
+    private var videoSize: Size? = null
+    private var videoStabModes: IntArray? = null
+
     private val executor = Executor { command -> cameraHandler.post(command) }
 
     // Shared state for one in-flight RAW burst. Guarded by rawLock.
     private val rawLock = Any()
     private var stillInFlight = false
     private var burstDispatched = false
+    private var fastImageReceived = false
     private var imageCount = 0
     private var resultCount = 0
     private val receivedImages = ArrayList<RawImageData>()
@@ -159,6 +180,19 @@ class CameraController(
         }
     }
 
+    private val fastTimeout = Runnable {
+        var timedOut = false
+        synchronized(rawLock) {
+            if (stillInFlight && !fastImageReceived) {
+                clearBurstStateLocked()
+                timedOut = true
+            }
+        }
+        if (timedOut) {
+            listener.onStillError("The photo did not save in time. Please try again.")
+        }
+    }
+
     /** Opens the camera and starts the preview into [previewTarget]. Safe to call repeatedly. */
     fun open(previewTarget: Surface) {
         lastPreviewTarget = previewTarget
@@ -173,13 +207,43 @@ class CameraController(
     fun close() {
         cameraHandler.post {
             generation++
+            torchEnabled = false
             releaseInternal()
         }
     }
 
-    /** Takes one 5-frame RAW burst, merges it in C++ and saves the JPEG to MediaStore. */
+    /** Takes one photo: fast single JPEG or the 5-frame RAW HDR burst, saved to MediaStore. */
     fun takePicture() {
         cameraHandler.post { takePictureInternal() }
+    }
+
+    /** Chooses fast single-JPEG photos (about 1 s) or the 5-frame RAW HDR burst. */
+    fun setFastPhotoMode(fast: Boolean) {
+        cameraHandler.post {
+            val newMode = if (fast) CaptureMode.FAST else CaptureMode.HDR
+            if (newMode == captureMode) return@post
+            captureMode = newMode
+            reopenPreviewIfOpen()
+        }
+    }
+
+    /** Switches between photo mode and video mode. Stops a running recording first. */
+    fun setVideoMode(enabled: Boolean) {
+        cameraHandler.post {
+            if (videoMode == enabled) return@post
+            if (recording) stopRecordingInternal()
+            videoMode = enabled
+        }
+    }
+
+    /** Starts video recording to the gallery. The caller must be in video mode. */
+    fun startRecording() {
+        cameraHandler.post { startRecordingInternal() }
+    }
+
+    /** Stops video recording and saves the clip to the gallery. */
+    fun stopRecording() {
+        cameraHandler.post { stopRecordingInternal() }
     }
 
     /** Switches to the next camera lens that supports HDR RAW capture. */
@@ -349,17 +413,37 @@ class CameraController(
             zoomRatio = zoomRatio.coerceIn(1f, maxZoomRatio)
             hasFlashUnit = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true &&
                 lensFacing == CameraCharacteristics.LENS_FACING_BACK
-            torchEnabled = false
-
-            // Max supported RAW resolution, with 7 buffers for the 5-frame burst.
-            val reader = ImageReader.newInstance(
-                rawSize.width,
-                rawSize.height,
-                ImageFormat.RAW_SENSOR,
-                RAW_MAX_IMAGES
+            torchEnabled = torchEnabled && hasFlashUnit
+            videoStabModes = characteristics.get(
+                CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES
             )
-            reader.setOnImageAvailableListener({ r -> onRawImageAvailable(gen, r) }, captureHandler)
-            rawReader = reader
+            videoSize = chooseVideoSize(map.getOutputSizes(MediaRecorder::class.java))
+
+            // Fast photo mode uses the camera's own JPEG encoder (one frame, about 1 s).
+            // HDR mode uses the RAW_SENSOR reader for the 5-frame burst (7 buffers).
+            val captureSurface: Surface
+            if (captureMode == CaptureMode.FAST) {
+                val jpegSize = choosePreviewSize(map.getOutputSizes(ImageFormat.JPEG)) ?: previewSize
+                val jpeg = ImageReader.newInstance(
+                    jpegSize.width,
+                    jpegSize.height,
+                    ImageFormat.JPEG,
+                    JPEG_MAX_IMAGES
+                )
+                jpeg.setOnImageAvailableListener({ r -> onJpegImageAvailable(gen, r) }, captureHandler)
+                jpegReader = jpeg
+                captureSurface = jpeg.surface
+            } else {
+                val reader = ImageReader.newInstance(
+                    rawSize.width,
+                    rawSize.height,
+                    ImageFormat.RAW_SENSOR,
+                    RAW_MAX_IMAGES
+                )
+                reader.setOnImageAvailableListener({ r -> onRawImageAvailable(gen, r) }, captureHandler)
+                rawReader = reader
+                captureSurface = reader.surface
+            }
 
             manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
@@ -368,7 +452,7 @@ class CameraController(
                         return
                     }
                     cameraDevice = camera
-                    createSession(gen, camera, previewTarget, reader, previewSize)
+                    createSession(gen, camera, previewTarget, captureSurface, previewSize)
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
@@ -402,13 +486,13 @@ class CameraController(
         gen: Int,
         camera: CameraDevice,
         previewTarget: Surface,
-        reader: ImageReader,
+        captureSurface: Surface,
         previewSize: Size
     ) {
         try {
             val configs = listOf(
                 OutputConfiguration(previewTarget),
-                OutputConfiguration(reader.surface)
+                OutputConfiguration(captureSurface)
             )
             val sessionConfiguration = SessionConfiguration(
                 SessionConfiguration.SESSION_REGULAR,
@@ -458,23 +542,7 @@ class CameraController(
                 builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
             }
             // Keep the latest preview exposure settings for the manual burst capture.
-            val previewCallback = object : CameraCaptureSession.CaptureCallback() {
-                override fun onCaptureCompleted(
-                    s: CameraCaptureSession,
-                    request: CaptureRequest,
-                    result: TotalCaptureResult
-                ) {
-                    if (gen != generation) return
-                    val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
-                    if (exposure != null && exposure > 0L) latestExposureTimeNs = exposure
-                    val sensitivity = result.get(CaptureResult.SENSOR_SENSITIVITY)
-                    if (sensitivity != null && sensitivity > 0) latestSensitivity = sensitivity
-                    val frameDuration = result.get(CaptureResult.SENSOR_FRAME_DURATION)
-                    if (frameDuration != null && frameDuration > 0L) {
-                        latestFrameDurationNs = frameDuration
-                    }
-                }
-            }
+            val previewCallback = resultCallback(gen)
             previewRequestBuilder = builder
             previewCaptureCallback = previewCallback
             applyPreviewRequest()
@@ -488,11 +556,30 @@ class CameraController(
             } else {
                 "$facingName camera"
             }
-            listener.onCameraActive(label, lensFacing, hasFlashUnit)
+            listener.onCameraActive(label, lensFacing, hasFlashUnit, torchEnabled)
             listener.onPreviewStarted(previewSize, sensorOrientation)
         } catch (e: Exception) {
             if (gen == generation) {
                 listener.onCameraError("The camera preview could not start: ${e.message}")
+            }
+        }
+    }
+
+    /** Saves the latest metered exposure values from the preview frames. */
+    private fun resultCallback(gen: Int): CameraCaptureSession.CaptureCallback {
+        return object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(
+                s: CameraCaptureSession,
+                request: CaptureRequest,
+                result: TotalCaptureResult
+            ) {
+                if (gen != generation) return
+                val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                if (exposure != null && exposure > 0L) latestExposureTimeNs = exposure
+                val sensitivity = result.get(CaptureResult.SENSOR_SENSITIVITY)
+                if (sensitivity != null && sensitivity > 0) latestSensitivity = sensitivity
+                val frameDuration = result.get(CaptureResult.SENSOR_FRAME_DURATION)
+                if (frameDuration != null && frameDuration > 0L) latestFrameDurationNs = frameDuration
             }
         }
     }
@@ -532,6 +619,10 @@ class CameraController(
 
     /** Cycles to the next RAW-capable camera. Runs on the camera thread. */
     private fun switchCameraInternal() {
+        if (recording) {
+            listener.onCameraNotice("Stop the video before you switch camera.")
+            return
+        }
         val target = lastPreviewTarget
         if (target == null || !target.isValid) {
             listener.onCameraNotice("The preview is not ready yet.")
@@ -542,6 +633,17 @@ class CameraController(
             return
         }
         cameraIndex = (cameraIndex + 1) % usableCameraIds.size
+        torchEnabled = false
+        val gen = ++generation
+        releaseInternal()
+        openCamera(gen, target)
+    }
+
+    /** Reopens the camera after a photo mode change so the session has the right reader. */
+    private fun reopenPreviewIfOpen() {
+        if (recording || videoMode) return
+        val target = lastPreviewTarget ?: return
+        if (!target.isValid || cameraDevice == null) return
         val gen = ++generation
         releaseInternal()
         openCamera(gen, target)
@@ -551,8 +653,20 @@ class CameraController(
         val gen = generation
         val device = cameraDevice
         val session = captureSession
+        if (device == null || session == null) {
+            listener.onStillError("The camera is not ready yet.")
+            return
+        }
+        if (videoMode) {
+            listener.onStillError("Photos are off in video mode.")
+            return
+        }
+        if (captureMode == CaptureMode.FAST) {
+            takeFastPhotoInternal(gen, device, session)
+            return
+        }
         val reader = rawReader
-        if (device == null || session == null || reader == null) {
+        if (reader == null) {
             listener.onStillError("The camera is not ready yet.")
             return
         }
@@ -617,7 +731,7 @@ class CameraController(
                 clearBurstStateLocked()
                 stillInFlight = true
             }
-            listener.onStillStarted()
+            listener.onStillStarted(false)
             cameraHandler.removeCallbacks(captureTimeout)
             cameraHandler.postDelayed(captureTimeout, RAW_CAPTURE_TIMEOUT_MS)
             session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
@@ -645,6 +759,138 @@ class CameraController(
             synchronized(rawLock) { clearBurstStateLocked() }
             cameraHandler.removeCallbacks(captureTimeout)
             listener.onStillError("The HDR photo capture could not start: ${e.message}")
+        }
+    }
+
+    /** Fast photo mode: one JPEG from the camera, saved to MediaStore in about one second. */
+    private fun takeFastPhotoInternal(gen: Int, device: CameraDevice, session: CameraCaptureSession) {
+        val reader = jpegReader
+        if (reader == null) {
+            listener.onStillError("The camera is not ready yet.")
+            return
+        }
+        val busy = synchronized(rawLock) { stillInFlight }
+        if (busy) {
+            listener.onStillError("A photo is still being saved. Please wait.")
+            return
+        }
+        if (!context.hasCameraPermission()) {
+            listener.onStillError("Camera permission is missing.")
+            return
+        }
+        try {
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+            builder.addTarget(reader.surface)
+            builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            if (afModes?.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) == true) {
+                builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            }
+            if (awbModes?.contains(CaptureRequest.CONTROL_AWB_MODE_AUTO) == true) {
+                builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+            }
+            cropRegion()?.let { builder.set(CaptureRequest.SCALER_CROP_REGION, it) }
+            if (hasFlashUnit) {
+                builder.set(
+                    CaptureRequest.FLASH_MODE,
+                    if (torchEnabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
+                )
+            }
+            builder.set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation())
+            synchronized(rawLock) {
+                clearBurstStateLocked()
+                stillInFlight = true
+            }
+            listener.onStillStarted(true)
+            cameraHandler.removeCallbacks(fastTimeout)
+            cameraHandler.postDelayed(fastTimeout, FAST_CAPTURE_TIMEOUT_MS)
+            session.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureFailed(
+                    s: CameraCaptureSession,
+                    request: CaptureRequest,
+                    failure: CaptureFailure
+                ) {
+                    failFast(gen, "The photo capture failed. Please try again.")
+                }
+
+                override fun onCaptureSequenceAborted(s: CameraCaptureSession, sequenceId: Int) {
+                    failFast(gen, "The camera stopped the photo capture. Please try again.")
+                }
+            }, captureHandler)
+        } catch (e: Exception) {
+            synchronized(rawLock) { clearBurstStateLocked() }
+            cameraHandler.removeCallbacks(fastTimeout)
+            listener.onStillError("The fast photo capture could not start: ${e.message}")
+        }
+    }
+
+    /** Runs on the capture thread. Reads the JPEG from the camera and saves it to MediaStore. */
+    private fun onJpegImageAvailable(gen: Int, reader: ImageReader) {
+        val image: Image? = try {
+            reader.acquireNextImage()
+        } catch (e: Exception) {
+            null
+        }
+        if (image == null) {
+            failFast(gen, "The photo could not be read from the camera.")
+            return
+        }
+        val bytes: ByteArray? = try {
+            val buffer = image.planes[0].buffer
+            buffer.position(0)
+            ByteArray(buffer.remaining()).also { buffer.get(it) }
+        } catch (e: Exception) {
+            null
+        } finally {
+            image.close()
+        }
+        var accepted = false
+        synchronized(rawLock) {
+            if (gen == generation && stillInFlight && !fastImageReceived && bytes != null) {
+                fastImageReceived = true
+                accepted = true
+            }
+        }
+        if (!accepted) {
+            if (bytes == null) failFast(gen, "The photo could not be read from the camera.")
+            return
+        }
+        val data = bytes ?: return
+        processHandler.post {
+            val outcome: Result<String> = try {
+                Result.success(saveJpegToMediaStore(data, "Photo_"))
+            } catch (e: SecurityException) {
+                Result.failure(e)
+            } catch (e: IOException) {
+                Result.failure(e)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            cameraHandler.post {
+                if (gen == generation) {
+                    cameraHandler.removeCallbacks(fastTimeout)
+                    synchronized(rawLock) { clearBurstStateLocked() }
+                }
+                outcome.fold(
+                    onSuccess = { uri -> listener.onStillSaved(uri, true) },
+                    onFailure = { error -> listener.onStillError(stillErrorMessage(error)) }
+                )
+            }
+        }
+    }
+
+    /** Marks the in-flight fast photo failed and reports the message once. */
+    private fun failFast(gen: Int, message: String) {
+        var report = false
+        synchronized(rawLock) {
+            if (gen == generation && stillInFlight && !fastImageReceived) {
+                clearBurstStateLocked()
+                report = true
+            }
+        }
+        if (report) {
+            cameraHandler.removeCallbacks(fastTimeout)
+            listener.onStillError(message)
         }
     }
 
@@ -865,7 +1111,7 @@ class CameraController(
                 }
             }
             outcome.fold(
-                onSuccess = { uri -> listener.onStillSaved(uri) },
+                onSuccess = { uri -> listener.onStillSaved(uri, false) },
                 onFailure = { error -> listener.onStillError(stillErrorMessage(error)) }
             )
         }
@@ -875,6 +1121,7 @@ class CameraController(
     private fun clearBurstStateLocked() {
         stillInFlight = false
         burstDispatched = false
+        fastImageReceived = false
         imageCount = 0
         resultCount = 0
         receivedImages.clear()
@@ -898,8 +1145,8 @@ class CameraController(
         }
     }
 
-    private fun saveJpegToMediaStore(bytes: ByteArray): String {
-        val name = "HDRLUT_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jpg"
+    private fun saveJpegToMediaStore(bytes: ByteArray, namePrefix: String = "HDRLUT_"): String {
+        val name = namePrefix + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jpg"
         val resolver = context.contentResolver
         val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -949,13 +1196,14 @@ class CameraController(
 
     private fun releaseInternal() {
         cameraHandler.removeCallbacks(captureTimeout)
+        cameraHandler.removeCallbacks(fastTimeout)
+        releaseRecorder()
         synchronized(rawLock) {
             clearBurstStateLocked()
         }
         latestExposureTimeNs = null
         latestSensitivity = null
         latestFrameDurationNs = null
-        torchEnabled = false
         previewRequestBuilder = null
         previewCaptureCallback = null
         try {
@@ -976,6 +1224,378 @@ class CameraController(
             // Already closed.
         }
         rawReader = null
+        try {
+            jpegReader?.close()
+        } catch (ignored: Exception) {
+            // Already closed.
+        }
+        jpegReader = null
+    }
+
+    // ----- Video recording -----
+
+    /** Starts a video recording into MediaStore. Runs on the camera thread. */
+    private fun startRecordingInternal() {
+        val gen = generation
+        val device = cameraDevice
+        val previewTarget = lastPreviewTarget
+        if (device == null || previewTarget == null || !previewTarget.isValid) {
+            listener.onRecordingError("The camera is not ready yet.")
+            return
+        }
+        if (!videoMode) {
+            listener.onRecordingError("Switch to VIDEO mode first.")
+            return
+        }
+        if (recording) return
+        val size = videoSize
+        if (size == null) {
+            listener.onRecordingError("This camera did not report a usable video size.")
+            return
+        }
+        if (!context.hasCameraPermission()) {
+            listener.onRecordingError("Camera permission is missing.")
+            return
+        }
+        val withAudio = context.hasRecordAudioPermission()
+        var recorder: MediaRecorder? = null
+        var pfd: ParcelFileDescriptor? = null
+        var uri: Uri? = null
+        try {
+            uri = createVideoMediaStoreEntry()
+            pfd = context.contentResolver.openFileDescriptor(uri, "w")
+                ?: throw IOException("MediaStore did not open the video file")
+            recorder = newMediaRecorder()
+            recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+            if (withAudio) {
+                recorder.setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
+            }
+            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            recorder.setOutputFile(pfd.fileDescriptor)
+            recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+            recorder.setVideoSize(size.width, size.height)
+            recorder.setVideoFrameRate(VIDEO_FPS)
+            recorder.setVideoEncodingBitRate(videoBitrate(size))
+            recorder.setOrientationHint(jpegOrientation())
+            if (withAudio) {
+                recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                recorder.setAudioEncodingBitRate(AUDIO_BITRATE)
+                recorder.setAudioSamplingRate(AUDIO_SAMPLE_RATE)
+            }
+            recorder.prepare()
+            val recorderSurface = recorder.surface
+            mediaRecorder = recorder
+            videoPfd = pfd
+            videoUri = uri
+            recording = true
+            if (!withAudio) {
+                listener.onCameraNotice("Recording video without sound. Allow Microphone to record sound.")
+            }
+            replaceSession(
+                gen,
+                device,
+                previewTarget,
+                recorderSurface,
+                onConfigured = { session ->
+                    startRecordingRequest(gen, device, session, previewTarget, recorderSurface)
+                },
+                onFailed = { failRecording(gen, "The video preview could not start.") }
+            )
+        } catch (e: Exception) {
+            recording = false
+            mediaRecorder = null
+            videoPfd = null
+            videoUri = null
+            try {
+                recorder?.release()
+            } catch (ignored: Exception) {
+                // Already released.
+            }
+            try {
+                pfd?.close()
+            } catch (ignored: Exception) {
+                // Already closed.
+            }
+            if (uri != null) deleteQuietly(uri)
+            listener.onRecordingError("Video recording could not start: ${e.message}")
+        }
+    }
+
+    /** Replaces the preview session with preview plus one extra output surface. */
+    private fun replaceSession(
+        gen: Int,
+        device: CameraDevice,
+        previewTarget: Surface,
+        extraSurface: Surface,
+        onConfigured: (CameraCaptureSession) -> Unit,
+        onFailed: () -> Unit
+    ) {
+        try {
+            try {
+                captureSession?.close()
+            } catch (ignored: Exception) {
+                // Already closed.
+            }
+            captureSession = null
+            previewRequestBuilder = null
+            previewCaptureCallback = null
+            val configs = listOf(
+                OutputConfiguration(previewTarget),
+                OutputConfiguration(extraSurface)
+            )
+            val sessionConfiguration = SessionConfiguration(
+                SessionConfiguration.SESSION_REGULAR,
+                configs,
+                executor,
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        if (gen != generation) {
+                            session.close()
+                            return
+                        }
+                        captureSession = session
+                        onConfigured(session)
+                    }
+
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        if (gen == generation) onFailed()
+                    }
+                }
+            )
+            device.createCaptureSession(sessionConfiguration)
+        } catch (e: Exception) {
+            if (gen == generation) onFailed()
+        }
+    }
+
+    /** Sends the TEMPLATE_RECORD repeating request and starts the recorder. */
+    private fun startRecordingRequest(
+        gen: Int,
+        device: CameraDevice,
+        session: CameraCaptureSession,
+        previewTarget: Surface,
+        recorderSurface: Surface
+    ) {
+        val recorder = mediaRecorder
+        if (!recording || recorder == null) {
+            session.close()
+            return
+        }
+        try {
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+            builder.addTarget(previewTarget)
+            builder.addTarget(recorderSurface)
+            builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            if (afModes?.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO) == true) {
+                builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+            } else if (afModes?.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) == true) {
+                builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            }
+            if (awbModes?.contains(CaptureRequest.CONTROL_AWB_MODE_AUTO) == true) {
+                builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+            }
+            if (videoStabModes?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true) {
+                builder.set(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                )
+            }
+            cropRegion()?.let { builder.set(CaptureRequest.SCALER_CROP_REGION, it) }
+            if (hasFlashUnit) {
+                builder.set(
+                    CaptureRequest.FLASH_MODE,
+                    if (torchEnabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
+                )
+            }
+            val callback = resultCallback(gen)
+            previewRequestBuilder = builder
+            previewCaptureCallback = callback
+            session.setRepeatingRequest(builder.build(), callback, cameraHandler)
+            recorder.start()
+            listener.onRecordingStarted()
+        } catch (e: Exception) {
+            failRecording(gen, "Video recording could not start: ${e.message}")
+        }
+    }
+
+    /** Stops recording, saves the clip and brings the photo preview session back. */
+    private fun stopRecordingInternal() {
+        if (!recording) return
+        val recorder = mediaRecorder
+        val uri = videoUri
+        val gen = generation
+        recording = false
+        mediaRecorder = null
+        videoUri = null
+        try {
+            captureSession?.stopRepeating()
+        } catch (ignored: Exception) {
+            // Session may already be closed.
+        }
+        var stopped = false
+        try {
+            recorder?.stop()
+            stopped = true
+        } catch (e: Exception) {
+            stopped = false
+        }
+        try {
+            recorder?.reset()
+        } catch (ignored: Exception) {
+            // Already reset.
+        }
+        try {
+            recorder?.release()
+        } catch (ignored: Exception) {
+            // Already released.
+        }
+        try {
+            videoPfd?.close()
+        } catch (ignored: Exception) {
+            // Already closed.
+        }
+        videoPfd = null
+        var savedUri: String? = null
+        if (stopped && uri != null) {
+            savedUri = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val done = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+                    context.contentResolver.update(uri, done, null, null)
+                }
+                uri.toString()
+            } catch (e: Exception) {
+                null
+            }
+        }
+        if (savedUri == null && uri != null) deleteQuietly(uri)
+        if (savedUri != null) {
+            listener.onRecordingStopped(savedUri)
+        } else {
+            listener.onRecordingError("The video was too short or could not be saved.")
+        }
+        val target = lastPreviewTarget
+        if (gen == generation && target != null && target.isValid) {
+            val newGen = ++generation
+            releaseInternal()
+            openCamera(newGen, target)
+        }
+    }
+
+    /** Aborts a failed recording, reports the error and restores the preview. */
+    private fun failRecording(gen: Int, message: String) {
+        if (gen != generation) return
+        releaseRecorder()
+        listener.onRecordingError(message)
+        val target = lastPreviewTarget
+        if (target != null && target.isValid) {
+            val newGen = ++generation
+            releaseInternal()
+            openCamera(newGen, target)
+        }
+    }
+
+    /** Stops and releases the recorder. A running clip is saved when it can be finalized. */
+    private fun releaseRecorder() {
+        val recorder = mediaRecorder
+        val uri = videoUri
+        val wasRecording = recording
+        recording = false
+        mediaRecorder = null
+        videoUri = null
+        var stopped = false
+        if (wasRecording) {
+            try {
+                recorder?.stop()
+                stopped = true
+            } catch (ignored: Exception) {
+                stopped = false
+            }
+        }
+        try {
+            recorder?.reset()
+        } catch (ignored: Exception) {
+            // Already reset.
+        }
+        try {
+            recorder?.release()
+        } catch (ignored: Exception) {
+            // Already released.
+        }
+        try {
+            videoPfd?.close()
+        } catch (ignored: Exception) {
+            // Already closed.
+        }
+        videoPfd = null
+        if (uri == null) return
+        if (wasRecording && stopped) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val done = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+                    context.contentResolver.update(uri, done, null, null)
+                }
+            } catch (ignored: Exception) {
+                // The file stays pending and hidden; the next recording is not affected.
+            }
+        } else {
+            deleteQuietly(uri)
+        }
+    }
+
+    private fun createVideoMediaStoreEntry(): Uri {
+        val name = "VIDEO_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".mp4"
+        val resolver = context.contentResolver
+        val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        } else {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        }
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, name)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/HDR LUT Camera")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+        }
+        return resolver.insert(collection, values)
+            ?: throw IOException("MediaStore did not return a new video entry")
+    }
+
+    private fun deleteQuietly(uri: Uri) {
+        try {
+            context.contentResolver.delete(uri, null, null)
+        } catch (ignored: Exception) {
+            // Nothing else we can do.
+        }
+    }
+
+    private fun newMediaRecorder(): MediaRecorder {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            MediaRecorder(context)
+        } else {
+            @Suppress("DEPRECATION")
+            MediaRecorder()
+        }
+    }
+
+    private fun videoBitrate(size: Size): Int {
+        return (size.width.toLong() * size.height.toLong() * 8L)
+            .coerceIn(MIN_VIDEO_BITRATE, MAX_VIDEO_BITRATE)
+            .toInt()
+    }
+
+    /** Prefers 1080p, then 720p, then the closest smaller size for video recording. */
+    private fun chooseVideoSize(sizes: Array<Size>?): Size? {
+        if (sizes == null || sizes.isEmpty()) return null
+        val landscape = sizes.filter { it.width >= it.height }
+        val pool = if (landscape.isNotEmpty()) landscape else sizes.toList()
+        pool.firstOrNull { it.width == 1920 && it.height == 1080 }?.let { return it }
+        pool.firstOrNull { it.width == 1280 && it.height == 720 }?.let { return it }
+        return pool.filter { it.width <= 1920 && it.height <= 1080 }
+            .maxByOrNull { it.width.toLong() * it.height }
+            ?: pool.minByOrNull { it.width.toLong() * it.height }
     }
 
     private fun jpegOrientation(): Int {
@@ -1025,11 +1645,26 @@ class CameraController(
 
         /** A burst that has not delivered all 5 frames and results in this time failed. */
         private const val RAW_CAPTURE_TIMEOUT_MS = 12000L
+
+        /** JPEG ImageReader buffers for the fast photo mode. */
+        private const val JPEG_MAX_IMAGES = 2
+
+        /** A fast photo that has not arrived in this time failed. */
+        private const val FAST_CAPTURE_TIMEOUT_MS = 8000L
+
+        private const val VIDEO_FPS = 30
+        private const val AUDIO_BITRATE = 128_000
+        private const val AUDIO_SAMPLE_RATE = 44_100
+        private const val MIN_VIDEO_BITRATE = 6_000_000L
+        private const val MAX_VIDEO_BITRATE = 20_000_000L
     }
 }
 
 internal fun Context.hasCameraPermission(): Boolean =
     checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+internal fun Context.hasRecordAudioPermission(): Boolean =
+    checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
 /** Current display rotation as a Surface.ROTATION_* constant. */
 internal fun Context.currentDisplayRotation(): Int {
