@@ -3,6 +3,7 @@ import java.util.Locale
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 // ---------------------------------------------------------------------------
@@ -102,8 +103,8 @@ android {
         applicationId = "com.ahmed.hdrlutcamera"
         minSdk = 28
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.2.0-pro"
+        versionCode = 6
+        versionName = "2.0.0-pro"
 
         // Real phones: 64-bit and 32-bit ARM.
         ndk {
@@ -139,10 +140,23 @@ android {
 
     buildFeatures {
         buildConfig = false
+        compose = true
+    }
+
+    packaging {
+        resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
     }
 }
 
-// Phase 3 uses only the Android framework, the Kotlin standard library and the C++17
-// standard library (NDK). No third-party dependencies are needed.
+// Jetpack Compose UI + coroutines. The capture pipeline and the RAW processor are
+// still the Android framework (Camera2) and the C++17 NDK code only.
 dependencies {
+    val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
+    implementation(composeBom)
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material:material")
+    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 }

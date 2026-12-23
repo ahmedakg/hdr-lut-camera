@@ -81,6 +81,28 @@ class CubeLut private constructor(
             return CubeLut(size, values, title)
         }
 
+        /**
+         * Identity 33x33x33 LUT: returns every colour unchanged. The native RAW pipeline
+         * needs a LUT to run, so the natural photo mode loads this one and keeps the
+         * neutral filmic roll-off only (no warm colour shift, no LUT look).
+         */
+        fun identity(): CubeLut {
+            val size = EXPECTED_SIZE
+            val values = FloatArray(EXPECTED_VALUES)
+            var index = 0
+            val step = 1f / (size - 1)
+            for (b in 0 until size) {
+                for (g in 0 until size) {
+                    for (r in 0 until size) {
+                        values[index++] = r * step
+                        values[index++] = g * step
+                        values[index++] = b * step
+                    }
+                }
+            }
+            return CubeLut(size, values, "Identity")
+        }
+
         private fun checkTriple(tokens: List<String>, expected: Float, name: String, lineNumber: Int) {
             val ok = tokens.size >= 4 && (1..3).all { tokens[it].toFloatOrNull() == expected }
             if (!ok) {
