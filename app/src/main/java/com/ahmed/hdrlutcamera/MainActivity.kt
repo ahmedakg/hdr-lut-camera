@@ -19,13 +19,12 @@ import android.widget.Toast
 
 /**
  * Live Camera2 viewfinder rendered with OpenGL ES 3.0 (filmic highlight roll-off +
- * 33x33x33 3D LUT), and a shutter button that takes a 5-frame RAW burst, merges it for HDR
- * in the C++17 pipeline (alignment, weighted merge, demosaic, white balance, CCM, same
- * roll-off + LUT) and saves a JPEG through MediaStore.
+ * 33x33x33 3D LUT). Photo mode has two capture paths: "FAST" saves one JPEG from the
+ * camera in about one second, "HDR" takes the 5-frame RAW burst and merges it in C++.
+ * Video mode records H.264/MP4 with sound to the gallery.
  *
- * Phone camera controls: lens switch, torch, digital zoom (1x/2x/5x), rule-of-thirds grid
- * and a settings dialog. Clear messages cover missing permission, missing camera or
- * missing RAW support.
+ * iPhone-style controls: PHOTO/VIDEO switch, lens switch, torch, digital zoom (1x/2x/5x),
+ * rule-of-thirds grid and a settings dialog.
  */
 class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.Listener {
 
@@ -34,9 +33,13 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
     private lateinit var cameraController: CameraController
     private lateinit var messageView: TextView
     private lateinit var gridView: GridOverlayView
+    private lateinit var shutterButton: ImageButton
     private lateinit var flashButton: TextView
     private lateinit var gridButton: TextView
     private lateinit var flipButton: TextView
+    private lateinit var photoModeButton: TextView
+    private lateinit var modePhotoTab: TextView
+    private lateinit var modeVideoTab: TextView
     private lateinit var zoom1x: TextView
     private lateinit var zoom2x: TextView
     private lateinit var zoom5x: TextView
@@ -44,9 +47,14 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
     private var previewSurface: Surface? = null
     private var cameraReady = false
     private var permissionRequested = false
+    private var audioRequested = false
     private var flashOn = false
     private var hasFlash = false
     private var gridOn = false
+    private var videoMode = false
+    private var recording = false
+    private var fastPhotoMode = false
+    private var lastCameraLabel: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,6 +76,7 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
         val prefs = getSharedPreferences(SETTINGS_PREFS, MODE_PRIVATE)
         gridOn = prefs.getBoolean("grid_enabled", false)
         gridView.visibility = if (gridOn) View.VISIBLE else View.GONE
+        fastPhotoMode = prefs.getBoolean("fast_photo_mode", false)
 
         renderer = PreviewRenderer(this, LUT_ASSET_PATH, this)
         renderer.displayRotation = currentDisplayRotation()
@@ -77,12 +86,17 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
         glView.renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
 
         cameraController = CameraController(this, LUT_ASSET_PATH, this)
-        val shutterButton = findViewById<ImageButton>(R.id.shutter_button)
+        cameraController.setFastPhotoMode(fastPhotoMode)
+
+        shutterButton = findViewById(R.id.shutter_button)
         shutterButton.setOnClickListener { onShutterClicked() }
 
         flashButton = findViewById(R.id.flash_button)
         gridButton = findViewById(R.id.grid_button)
         flipButton = findViewById(R.id.flip_button)
+        photoModeButton = findViewById(R.id.photo_mode_button)
+        modePhotoTab = findViewById(R.id.mode_photo)
+        modeVideoTab = findViewById(R.id.mode_video)
         zoom1x = findViewById(R.id.zoom_1x)
         zoom2x = findViewById(R.id.zoom_2x)
         zoom5x = findViewById(R.id.zoom_5x)
@@ -90,6 +104,9 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
         flashButton.setOnClickListener { toggleTorch() }
         gridButton.setOnClickListener { setGrid(!gridOn) }
         flipButton.setOnClickListener { cameraController.switchCamera() }
+        photoModeButton.setOnClickListener { setFastPhotoMode(!fastPhotoMode) }
+        modePhotoTab.setOnClickListener { selectPhotoMode() }
+        modeVideoTab.setOnClickListener { selectVideoMode() }
         findViewById<TextView>(R.id.settings_button).setOnClickListener { showSettings() }
 
         zoom1x.setOnClickListener { selectZoom(1f) }
@@ -99,6 +116,8 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
         updateFlashUi()
         updateGridUi()
         updateZoomUi(1f)
+        updatePhotoModeUi()
+        updateModeUi()
     }
 
     override fun onResume() {
@@ -124,7 +143,10 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
         cameraReady = false
         previewSurface = null
         flashOn = false
+        recording = false
+        lastCameraLabel = null
         updateFlashUi()
+        updateShutterUi()
         cameraController.close()
         glView.onPause()
         super.onPause()
@@ -141,6 +163,12 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_AUDIO_PERMISSION) {
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                Toast.makeText(this, "Microphone is on. Videos will have sound.", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
         if (requestCode != REQUEST_CAMERA_PERMISSION) return
         if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             hideMessage()
@@ -161,9 +189,78 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
             requestCameraPermissionOrOpenSettings()
         } else if (!cameraReady) {
             Toast.makeText(this, R.string.camera_not_ready, Toast.LENGTH_SHORT).show()
+        } else if (videoMode) {
+            if (recording) cameraController.stopRecording() else cameraController.startRecording()
         } else {
             cameraController.takePicture()
         }
+    }
+
+    private fun selectPhotoMode() {
+        if (!videoMode) return
+        videoMode = false
+        recording = false
+        cameraController.setVideoMode(false)
+        updateModeUi()
+    }
+
+    private fun selectVideoMode() {
+        if (videoMode) return
+        videoMode = true
+        recording = false
+        cameraController.setVideoMode(true)
+        updateModeUi()
+        ensureAudioPermission()
+    }
+
+    private fun ensureAudioPermission() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) return
+        if (!audioRequested) {
+            audioRequested = true
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_AUDIO_PERMISSION)
+        }
+    }
+
+    private fun updateModeUi() {
+        modePhotoTab.setTextColor(if (!videoMode) ACCENT_COLOR else Color.WHITE)
+        modeVideoTab.setTextColor(if (videoMode) ACCENT_COLOR else Color.WHITE)
+        photoModeButton.visibility = if (videoMode) View.INVISIBLE else View.VISIBLE
+        updateShutterUi()
+    }
+
+    private fun updateShutterUi() {
+        if (videoMode) {
+            shutterButton.setBackgroundResource(
+                if (recording) R.drawable.record_stop_button else R.drawable.record_button
+            )
+            shutterButton.contentDescription =
+                getString(if (recording) R.string.stop_recording else R.string.start_recording)
+        } else {
+            shutterButton.setBackgroundResource(R.drawable.shutter_button)
+            shutterButton.contentDescription = getString(R.string.shutter_description)
+        }
+    }
+
+    private fun setFastPhotoMode(fast: Boolean) {
+        if (videoMode) {
+            Toast.makeText(this, "Switch to PHOTO mode to change the photo mode.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        fastPhotoMode = fast
+        getSharedPreferences(SETTINGS_PREFS, MODE_PRIVATE).edit()
+            .putBoolean("fast_photo_mode", fastPhotoMode).apply()
+        cameraController.setFastPhotoMode(fastPhotoMode)
+        updatePhotoModeUi()
+        Toast.makeText(
+            this,
+            if (fastPhotoMode) R.string.fast_mode_on_toast else R.string.hdr_mode_on_toast,
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun updatePhotoModeUi() {
+        photoModeButton.text = getString(if (fastPhotoMode) R.string.fast_mode_on else R.string.hdr_mode_on)
+        photoModeButton.setTextColor(if (fastPhotoMode) ACCENT_COLOR else Color.WHITE)
     }
 
     private fun toggleTorch() {
@@ -270,19 +367,29 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
     override fun onCameraError(message: String) {
         runOnUiThread {
             cameraReady = false
+            recording = false
+            updateShutterUi()
             showMessage(message)
         }
     }
 
-    override fun onStillStarted() {
+    override fun onStillStarted(fastMode: Boolean) {
         runOnUiThread {
-            Toast.makeText(this, R.string.still_saving, Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this,
+                if (fastMode) R.string.still_saving_fast else R.string.still_saving,
+                Toast.LENGTH_SHORT
+            ).show()
         }
     }
 
-    override fun onStillSaved(uri: String) {
+    override fun onStillSaved(uri: String, fastMode: Boolean) {
         runOnUiThread {
-            Toast.makeText(this, R.string.still_saved, Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this,
+                if (fastMode) R.string.still_saved_fast else R.string.still_saved,
+                Toast.LENGTH_SHORT
+            ).show()
         }
     }
 
@@ -292,12 +399,15 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
         }
     }
 
-    override fun onCameraActive(cameraLabel: String, lensFacing: Int, hasFlash: Boolean) {
+    override fun onCameraActive(cameraLabel: String, lensFacing: Int, hasFlash: Boolean, torchOn: Boolean) {
         runOnUiThread {
             this.hasFlash = hasFlash
-            flashOn = false
+            flashOn = torchOn
             updateFlashUi()
-            Toast.makeText(this, cameraLabel, Toast.LENGTH_SHORT).show()
+            if (lastCameraLabel != cameraLabel) {
+                lastCameraLabel = cameraLabel
+                Toast.makeText(this, cameraLabel, Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -307,16 +417,40 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
         }
     }
 
+    override fun onRecordingStarted() {
+        runOnUiThread {
+            recording = true
+            updateShutterUi()
+            Toast.makeText(this, R.string.recording_started, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onRecordingStopped(uri: String) {
+        runOnUiThread {
+            recording = false
+            updateShutterUi()
+            Toast.makeText(this, R.string.video_saved, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    override fun onRecordingError(message: String) {
+        runOnUiThread {
+            recording = false
+            updateShutterUi()
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun showSettings() {
         val prefs = getSharedPreferences(SETTINGS_PREFS, MODE_PRIVATE)
         val lutEnabled = prefs.getBoolean("lut_enabled", true)
         val items = arrayOf(
             "LUT: ${if (lutEnabled) "On" else "Off"}",
+            "Photo mode: ${if (fastPhotoMode) "Fast (about 1 s)" else "HDR burst (5 frames)"}",
             "Grid lines: ${if (gridOn) "On" else "Off"}",
-            "Viewfinder: high resolution",
-            "Capture: 5-frame HDR burst",
+            "Video: 1080p, 30 fps, H.264",
             "JPEG quality: 95",
-            "About: HDR LUT Camera v1.1"
+            "About: HDR LUT Camera v1.2"
         )
         AlertDialog.Builder(this)
             .setTitle("Settings")
@@ -326,7 +460,8 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
                         prefs.edit().putBoolean("lut_enabled", !lutEnabled).apply()
                         Toast.makeText(this, "LUT toggled. Restart app to apply.", Toast.LENGTH_SHORT).show()
                     }
-                    1 -> setGrid(!gridOn)
+                    1 -> setFastPhotoMode(!fastPhotoMode)
+                    2 -> setGrid(!gridOn)
                     else -> Toast.makeText(this, "Option not yet wired.", Toast.LENGTH_SHORT).show()
                 }
             }
@@ -336,6 +471,7 @@ class MainActivity : Activity(), CameraController.Listener, PreviewRenderer.List
 
     companion object {
         private const val REQUEST_CAMERA_PERMISSION = 100
+        private const val REQUEST_AUDIO_PERMISSION = 101
         private const val LUT_ASSET_PATH = "luts/warm_natural_33.cube"
         private const val LUT_DISPLAY_NAME = "Warm Natural 33"
         private const val SETTINGS_PREFS = "hdr_lut_settings"
