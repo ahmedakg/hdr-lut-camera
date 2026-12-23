@@ -34,11 +34,30 @@ class PreviewRenderer(
 
         /** Called when a new camera frame is available. Safe to call from any thread. */
         fun onFrameAvailable()
+
+        /** Called on the GL thread about twice a second with a 32-bin luminance histogram. */
+        fun onHistogram(bins: IntArray) {}
     }
 
     /** Display rotation as a Surface.ROTATION_* constant. Updated by the Activity. */
     @Volatile
     var displayRotation: Int = Surface.ROTATION_0
+
+    /** Natural mode turns the 3D LUT off and keeps only the filmic highlight roll-off. */
+    @Volatile
+    var lutEnabled: Boolean = true
+
+    /** Draws animated warning stripes over clipped highlights (luminance above 0.96). */
+    @Volatile
+    var zebraEnabled: Boolean = false
+
+    /** Highlights sharp edges in colour (focus peaking) to help manual focus. */
+    @Volatile
+    var peakingEnabled: Boolean = false
+
+    /** Reads back a small luminance sample about twice a second for the histogram overlay. */
+    @Volatile
+    var histogramEnabled: Boolean = false
 
     private val appContext = context.applicationContext
     private val newFrame = AtomicBoolean(false)
@@ -70,6 +89,13 @@ class PreviewRenderer(
     private var locLutSize = -1
     private var locLutEnabled = -1
     private var locRolloffKnee = -1
+    private var locZebra = -1
+    private var locPeaking = -1
+    private var locTexelSize = -1
+
+    private var lastHistogramTimeMs = 0L
+    private var histogramBins = IntArray(HISTOGRAM_BINS)
+    private var histogramPixels = ByteArray(1)
 
     private val stMatrix = FloatArray(16)
     private val displayMatrix = FloatArray(16)
@@ -108,6 +134,9 @@ class PreviewRenderer(
             locLutSize = GLES30.glGetUniformLocation(program, "uLutSize")
             locLutEnabled = GLES30.glGetUniformLocation(program, "uLutEnabled")
             locRolloffKnee = GLES30.glGetUniformLocation(program, "uRolloffKnee")
+            locZebra = GLES30.glGetUniformLocation(program, "uZebra")
+            locPeaking = GLES30.glGetUniformLocation(program, "uPeaking")
+            locTexelSize = GLES30.glGetUniformLocation(program, "uTexelSize")
 
             vboId = createVertexBuffer()
             oesTextureId = GlUtils.createExternalTexture()
@@ -170,8 +199,13 @@ class PreviewRenderer(
         GLES30.glUniform1i(locLut, 1)
 
         GLES30.glUniform1f(locLutSize, CubeLut.EXPECTED_SIZE.toFloat())
-        GLES30.glUniform1f(locLutEnabled, if (lutLoaded) 1f else 0f)
+        GLES30.glUniform1f(locLutEnabled, if (lutLoaded && lutEnabled) 1f else 0f)
         GLES30.glUniform1f(locRolloffKnee, ROLLOFF_KNEE)
+        GLES30.glUniform1f(locZebra, if (zebraEnabled) 1f else 0f)
+        GLES30.glUniform1f(locPeaking, if (peakingEnabled) 1f else 0f)
+        val texW = if (previewWidth > 0) previewWidth.toFloat() else 1920f
+        val texH = if (previewHeight > 0) previewHeight.toFloat() else 1080f
+        GLES30.glUniform2f(locTexelSize, 1f / texW, 1f / texH)
         GLES30.glUniformMatrix4fv(locTexMatrix, 1, false, stMatrix, 0)
         GLES30.glUniformMatrix4fv(locDisplayMatrix, 1, false, displayMatrix, 0)
 
@@ -190,6 +224,38 @@ class PreviewRenderer(
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
         GLES30.glUseProgram(0)
+
+        if (histogramEnabled) {
+            readHistogram()
+        }
+    }
+
+    /** Reads the drawn frame back about twice a second and sends 32 luminance bins. */
+    private fun readHistogram() {
+        val now = System.currentTimeMillis()
+        if (now - lastHistogramTimeMs < HISTOGRAM_INTERVAL_MS) return
+        lastHistogramTimeMs = now
+        val w = viewWidth
+        val h = viewHeight
+        if (w <= 0 || h <= 0) return
+        val needed = w * h * 4
+        if (histogramPixels.size != needed) {
+            histogramPixels = ByteArray(needed)
+        }
+        GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, ByteBuffer.wrap(histogramPixels))
+        histogramBins.fill(0)
+        val step = 4 * HISTOGRAM_SAMPLE_STRIDE
+        var i = 0
+        while (i + 2 < needed) {
+            val r = histogramPixels[i].toInt() and 0xFF
+            val g = histogramPixels[i + 1].toInt() and 0xFF
+            val b = histogramPixels[i + 2].toInt() and 0xFF
+            val luma = (r * 77 + g * 150 + b * 29) shr 8
+            val bin = (luma * HISTOGRAM_BINS) shr 8
+            if (bin in 0 until HISTOGRAM_BINS) histogramBins[bin]++
+            i += step
+        }
+        listener.onHistogram(histogramBins.copyOf())
     }
 
     /**
@@ -304,6 +370,10 @@ class PreviewRenderer(
         /** Highlights above this level roll off smoothly instead of clipping. */
         const val ROLLOFF_KNEE = 0.85f
 
+        private const val HISTOGRAM_BINS = 32
+        private const val HISTOGRAM_INTERVAL_MS = 500L
+        private const val HISTOGRAM_SAMPLE_STRIDE = 37
+
         private const val VERTEX_SHADER = """#version 300 es
 layout(location = 0) in vec4 aPosition;
 layout(location = 1) in vec4 aTexCoord;
@@ -325,6 +395,9 @@ uniform highp sampler3D uLut;
 uniform float uLutSize;
 uniform float uLutEnabled;
 uniform float uRolloffKnee;
+uniform float uZebra;
+uniform float uPeaking;
+uniform vec2 uTexelSize;
 in vec2 vTexCoord;
 out vec4 fragColor;
 
@@ -336,15 +409,43 @@ vec3 filmicRollOff(vec3 color) {
     return mix(color, shoulder, step(vec3(uRolloffKnee), color));
 }
 
+float lumaOf(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
 void main() {
     vec3 color = texture(uTexture, vTexCoord).rgb;
+    vec3 original = color;
     color = clamp(filmicRollOff(color), 0.0, 1.0);
     if (uLutEnabled > 0.5) {
         // Exact texel-centre scaling for the 33x33x33 3D LUT.
         vec3 lutCoord = (color * (uLutSize - 1.0) + 0.5) / uLutSize;
         color = texture(uLut, lutCoord).rgb;
     }
-    fragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
+    color = clamp(color, 0.0, 1.0);
+
+    // Zebra stripes over clipped highlights (signal white, like a pro camera).
+    if (uZebra > 0.5) {
+        float sourceLuma = lumaOf(clamp(original, 0.0, 1.0));
+        if (sourceLuma > 0.96) {
+            float stripe = step(0.5, fract((gl_FragCoord.x + gl_FragCoord.y) / 14.0));
+            color = mix(color, vec3(0.05, 0.05, 0.05), stripe * 0.65);
+        }
+    }
+
+    // Focus peaking: a Laplacian-like luma gradient, drawn in yellow-green.
+    if (uPeaking > 0.5) {
+        float c = lumaOf(texture(uTexture, vTexCoord).rgb);
+        float l = lumaOf(texture(uTexture, vTexCoord - vec2(uTexelSize.x, 0.0)).rgb);
+        float r = lumaOf(texture(uTexture, vTexCoord + vec2(uTexelSize.x, 0.0)).rgb);
+        float t = lumaOf(texture(uTexture, vTexCoord - vec2(0.0, uTexelSize.y)).rgb);
+        float b = lumaOf(texture(uTexture, vTexCoord + vec2(0.0, uTexelSize.y)).rgb);
+        float edge = abs(l + r + t + b - 4.0 * c);
+        float peak = smoothstep(0.04, 0.10, edge);
+        color = mix(color, vec3(0.85, 1.0, 0.15), peak * 0.85);
+    }
+
+    fragColor = vec4(color, 1.0);
 }
 """
     }
