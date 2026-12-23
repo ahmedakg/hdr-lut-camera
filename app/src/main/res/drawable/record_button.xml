@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_pressed="true">
+        <shape android:shape="oval">
+            <solid android:color="#FFB3261E" />
+            <stroke
+                android:width="5dp"
+                android:color="#FFE0E0E0" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="oval">
+            <solid android:color="#FFFF3B30" />
+            <stroke
+                android:width="5dp"
+                android:color="#FFFFFFFF" />
+        </shape>
+    </item>
+</selector>

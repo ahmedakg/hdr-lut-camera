@@ -41,6 +41,14 @@
         android:orientation="horizontal">
 
         <TextView
+            android:id="@+id/photo_mode_button"
+            style="@style/CameraControl"
+            android:contentDescription="@string/photo_mode_description"
+            android:text="HDR"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <TextView
             android:id="@+id/flash_button"
             style="@style/CameraControl"
             android:text="⚡" />
@@ -93,7 +101,7 @@
             android:id="@+id/zoom_row"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="14dp"
+            android:layout_marginBottom="10dp"
             android:orientation="horizontal">
 
             <TextView
@@ -110,6 +118,25 @@
                 android:id="@+id/zoom_5x"
                 style="@style/ZoomChip"
                 android:text="5x" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/mode_row"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="14dp"
+            android:gravity="center"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/mode_photo"
+                style="@style/ModeTab"
+                android:text="@string/mode_photo" />
+
+            <TextView
+                android:id="@+id/mode_video"
+                style="@style/ModeTab"
+                android:text="@string/mode_video" />
         </LinearLayout>
 
         <ImageButton
