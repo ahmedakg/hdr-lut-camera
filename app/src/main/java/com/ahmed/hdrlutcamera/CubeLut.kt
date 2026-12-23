@@ -81,6 +81,14 @@ class CubeLut private constructor(
             return CubeLut(size, values, title)
         }
 
+        /** Builds a LUT from raw values (red fastest, 3 floats per entry). */
+        fun of(size: Int, data: FloatArray, title: String?): CubeLut {
+            require(size > 1 && data.size == size * size * size * 3) {
+                "LUT data must hold $size^3 * 3 values"
+            }
+            return CubeLut(size, data, title)
+        }
+
         /**
          * Identity 33x33x33 LUT: returns every colour unchanged. The native RAW pipeline
          * needs a LUT to run, so the natural photo mode loads this one and keeps the
