@@ -26,6 +26,7 @@ import com.ahmed.hdrlutcamera.camera.Camera2Controller
 import com.ahmed.hdrlutcamera.camera.CameraState
 import com.ahmed.hdrlutcamera.camera.CaptureMode
 import com.ahmed.hdrlutcamera.camera.ManualControls
+import com.ahmed.hdrlutcamera.camera.ShootingMode
 import com.ahmed.hdrlutcamera.ui.CameraActions
 import com.ahmed.hdrlutcamera.ui.CameraScreen
 
@@ -95,6 +96,7 @@ class MainActivity : ComponentActivity(), PreviewRenderer.Listener {
         if (!hasCameraPermission()) {
             requestPermissions(arrayOf(Manifest.permission.CAMERA), REQUEST_CAMERA_PERMISSION)
         }
+        controller.setAudioEnabled(hasAudioPermission())
         setContent {
             MaterialTheme(
                 colors = darkColors(
@@ -151,6 +153,14 @@ class MainActivity : ComponentActivity(), PreviewRenderer.Listener {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_AUDIO_PERMISSION) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            controller.setAudioEnabled(granted)
+            if (!granted) {
+                Toast.makeText(this, "Video will record without sound.", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
         if (requestCode != REQUEST_CAMERA_PERMISSION) return
         if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             val surface = lastSurface
@@ -164,6 +174,10 @@ class MainActivity : ComponentActivity(), PreviewRenderer.Listener {
                 Toast.LENGTH_LONG
             ).show()
         }
+    }
+
+    private fun hasAudioPermission(): Boolean {
+        return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     }
 
     // ----- PreviewRenderer.Listener (GL thread) -----
@@ -201,10 +215,23 @@ class MainActivity : ComponentActivity(), PreviewRenderer.Listener {
             renderer.peakingEnabled = state.peaking
             renderer.histogramEnabled = state.histogramEnabled
         }
+        LaunchedEffect(state.style, state.videoLog, state.shootingMode) {
+            renderer.style = state.style
+            renderer.logPreview = state.videoLog && state.shootingMode == ShootingMode.VIDEO
+            glView?.requestRender()
+        }
         val actions = remember {
             object : CameraActions {
                 override fun onShutter() {
-                    controller.takePhoto()
+                    if (cameraState.value.shootingMode == ShootingMode.VIDEO) {
+                        val wasRecording = cameraState.value.recording
+                        controller.toggleRecording()
+                        if (wasRecording) {
+                            // The saved clip has no still thumbnail: show a notice.
+                        }
+                    } else {
+                        controller.takePhoto()
+                    }
                 }
 
                 override fun onToggleFlash() {
@@ -213,6 +240,30 @@ class MainActivity : ComponentActivity(), PreviewRenderer.Listener {
 
                 override fun onCycleFormat() {
                     controller.cycleFormat()
+                }
+
+                override fun onCycleVideoQuality() {
+                    controller.cycleVideoQuality()
+                }
+
+                override fun onToggleVideoHdr() {
+                    controller.setVideoHdr(!cameraState.value.videoHdr)
+                }
+
+                override fun onToggleVideoLog() {
+                    controller.setVideoLog(!cameraState.value.videoLog)
+                }
+
+                override fun onToggleActionMode() {
+                    controller.setActionMode(!cameraState.value.actionMode)
+                }
+
+                override fun onToggleLock() {
+                    controller.setLocked(!cameraState.value.locked)
+                }
+
+                override fun onPauseResumeRecording() {
+                    controller.pauseResumeRecording()
                 }
 
                 override fun onSelectZoom(ratio: Float) {
@@ -240,8 +291,19 @@ class MainActivity : ComponentActivity(), PreviewRenderer.Listener {
                     controller.setManualEnabled(enabled)
                 }
 
-                override fun onSetMode(mode: CaptureMode) {
+                override fun onSetCaptureMode(mode: CaptureMode) {
                     controller.setMode(mode)
+                }
+
+                override fun onSetShootingMode(mode: ShootingMode) {
+                    if (mode == ShootingMode.VIDEO && !hasAudioPermission()) {
+                        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_AUDIO_PERMISSION)
+                    }
+                    controller.setShootingMode(mode)
+                }
+
+                override fun onSetStyle(settings: StyleSettings) {
+                    controller.setStyle(settings)
                 }
 
                 override fun onToggleZebra() {
@@ -283,6 +345,7 @@ class MainActivity : ComponentActivity(), PreviewRenderer.Listener {
 
     companion object {
         private const val REQUEST_CAMERA_PERMISSION = 100
+        private const val REQUEST_AUDIO_PERMISSION = 101
         private const val LUT_ASSET_PATH = "luts/warm_natural_33.cube"
         private val ACCENT_COLOR = Color(0xFFFFD60A)
     }

@@ -59,6 +59,18 @@ class PreviewRenderer(
     @Volatile
     var histogramEnabled: Boolean = false
 
+    /** Live Photographic Style: applied to the preview frames by the GL shader. */
+    @Volatile
+    var style: StyleSettings = StyleSettings()
+
+    /** Fine organic film grain layer (shader). */
+    @Volatile
+    var grainEnabled: Boolean = true
+
+    /** Flat / Log-Style preview: low contrast look, used while recording with videoLog. */
+    @Volatile
+    var logPreview: Boolean = false
+
     private val appContext = context.applicationContext
     private val newFrame = AtomicBoolean(false)
 
@@ -92,6 +104,13 @@ class PreviewRenderer(
     private var locZebra = -1
     private var locPeaking = -1
     private var locTexelSize = -1
+    private var locStyle = -1
+    private var locTone = -1
+    private var locWarmth = -1
+    private var locGrain = -1
+    private var locLog = -1
+    private var locSeed = -1
+    private var frameSeed = 0f
 
     private var lastHistogramTimeMs = 0L
     private var histogramBins = IntArray(HISTOGRAM_BINS)
@@ -126,7 +145,7 @@ class PreviewRenderer(
         GLES30.glDisable(GLES30.GL_CULL_FACE)
 
         try {
-            program = GlUtils.createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+            program = GlUtils.createProgram(StyleShader.VERTEX_SHADER, StyleShader.FRAGMENT_SHADER)
             locTexMatrix = GLES30.glGetUniformLocation(program, "uTexMatrix")
             locDisplayMatrix = GLES30.glGetUniformLocation(program, "uDisplayMatrix")
             locTexture = GLES30.glGetUniformLocation(program, "uTexture")
@@ -137,6 +156,12 @@ class PreviewRenderer(
             locZebra = GLES30.glGetUniformLocation(program, "uZebra")
             locPeaking = GLES30.glGetUniformLocation(program, "uPeaking")
             locTexelSize = GLES30.glGetUniformLocation(program, "uTexelSize")
+            locStyle = GLES30.glGetUniformLocation(program, "uStyle")
+            locTone = GLES30.glGetUniformLocation(program, "uStyleTone")
+            locWarmth = GLES30.glGetUniformLocation(program, "uStyleWarmth")
+            locGrain = GLES30.glGetUniformLocation(program, "uGrain")
+            locLog = GLES30.glGetUniformLocation(program, "uLog")
+            locSeed = GLES30.glGetUniformLocation(program, "uFrameSeed")
 
             vboId = createVertexBuffer()
             oesTextureId = GlUtils.createExternalTexture()
@@ -203,6 +228,15 @@ class PreviewRenderer(
         GLES30.glUniform1f(locRolloffKnee, ROLLOFF_KNEE)
         GLES30.glUniform1f(locZebra, if (zebraEnabled) 1f else 0f)
         GLES30.glUniform1f(locPeaking, if (peakingEnabled) 1f else 0f)
+        val currentStyle = style
+        GLES30.glUniform1i(locStyle, currentStyle.style.ordinal)
+        GLES30.glUniform1f(locTone, currentStyle.tone.coerceIn(-1f, 1f))
+        GLES30.glUniform1f(locWarmth, currentStyle.warmth.coerceIn(-1f, 1f))
+        GLES30.glUniform1f(locGrain, if (grainEnabled) StyleShader.GRAIN_STRENGTH else 0f)
+        GLES30.glUniform1f(locLog, if (logPreview) 1f else 0f)
+        frameSeed += 1f
+        if (frameSeed > 1000f) frameSeed = 0f
+        GLES30.glUniform1f(locSeed, frameSeed)
         val texW = if (previewWidth > 0) previewWidth.toFloat() else 1920f
         val texH = if (previewHeight > 0) previewHeight.toFloat() else 1080f
         GLES30.glUniform2f(locTexelSize, 1f / texW, 1f / texH)
