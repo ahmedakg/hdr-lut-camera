@@ -15,15 +15,19 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.BlackLevelPattern
+import android.hardware.camera2.params.DynamicRangeProfiles
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.RggbChannelVector
 import android.hardware.camera2.params.SessionConfiguration
+import android.hardware.camera2.params.TonemapCurve
 import android.media.Image
 import android.media.ImageReader
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Range
 import android.util.Size
 import android.view.Surface
@@ -32,10 +36,14 @@ import com.ahmed.hdrlutcamera.BurstFrameSpec
 import com.ahmed.hdrlutcamera.BurstProcessSpec
 import com.ahmed.hdrlutcamera.CubeLut
 import com.ahmed.hdrlutcamera.RawProcessor
+import com.ahmed.hdrlutcamera.StyleSettings
+import com.ahmed.hdrlutcamera.StyleShader
 import com.ahmed.hdrlutcamera.hasCameraPermission
 import com.ahmed.hdrlutcamera.media.DngFrame
 import com.ahmed.hdrlutcamera.media.ExifData
 import com.ahmed.hdrlutcamera.media.MediaSaver
+import com.ahmed.hdrlutcamera.media.VideoQuality
+import com.ahmed.hdrlutcamera.media.VideoRecorderManager
 import kotlinx.coroutines.runBlocking
 import java.nio.ByteBuffer
 import java.util.concurrent.Executor
@@ -43,6 +51,12 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.roundToInt
+
+/** Top-level camera mode: still photos or video recording. */
+enum class ShootingMode(val label: String) {
+    PHOTO("PHOTO"),
+    VIDEO("VIDEO")
+}
 
 /** One rear lens that the app can open (physical sub-camera, or the logical camera). */
 data class LensInfo(
@@ -98,6 +112,19 @@ data class CameraState(
     val format: OutputFormat = OutputFormat.ULTRA_HDR,
     val mode: CaptureMode = CaptureMode.NATURAL,
     val supportedModes: List<CaptureMode> = listOf(CaptureMode.NATURAL),
+    val shootingMode: ShootingMode = ShootingMode.PHOTO,
+    val videoQuality: VideoQuality = VideoQuality.UHD_30,
+    val videoHdr: Boolean = false,
+    val supportsVideoHdr: Boolean = false,
+    val videoLog: Boolean = false,
+    val actionMode: Boolean = false,
+    val supportsActionMode: Boolean = false,
+    val locked: Boolean = false,
+    val recording: Boolean = false,
+    val recordingPaused: Boolean = false,
+    val recordingElapsedSec: Int = 0,
+    val audioEnabled: Boolean = false,
+    val style: StyleSettings = StyleSettings(),
     val capturing: Boolean = false,
     val zebra: Boolean = false,
     val peaking: Boolean = false,
@@ -219,6 +246,13 @@ class Camera2Controller(
     private var awbModes: IntArray? = null
     private var noiseModes: IntArray? = null
     private var edgeModes: IntArray? = null
+    private var videoStabilizationModes: IntArray = IntArray(0)
+    private var opticalStabilizationModes: IntArray = IntArray(0)
+    private var tonemapModes: IntArray = IntArray(0)
+    private var availableFpsRanges: Array<Range<Int>> = emptyArray()
+    private var supportedVideoSizes: Array<Size> = emptyArray()
+    private var dynamicRangeProfiles: DynamicRangeProfiles? = null
+    private var supportsHlg10 = false
     private var zoomRange: Range<Float>? = null
     private var maxDigitalZoom = 1f
     private var lensFocalMm = 4.3f
@@ -232,6 +266,27 @@ class Camera2Controller(
     private var latestFrameDurationNs = 16_666_666L
     private var latestTransform: android.hardware.camera2.params.ColorSpaceTransform? = null
 
+    // Video recording state (camera thread only).
+    private val videoRecorder = VideoRecorderManager(context)
+    private var recorderSurface: Surface? = null
+    private var recordingSessionActive = false
+    @Volatile
+    private var videoSaving = false
+    private var videoStartTimeMs = 0L
+    private var videoAccumulatedMs = 0L
+
+    private val recordingTimer = object : Runnable {
+        override fun run() {
+            if (!state.recording || state.recordingPaused) return
+            val elapsedMs = videoAccumulatedMs + (SystemClock.elapsedRealtime() - videoStartTimeMs)
+            val sec = (elapsedMs / 1000L).toInt().coerceAtLeast(0)
+            if (sec != state.recordingElapsedSec) {
+                publishState { it.copy(recordingElapsedSec = sec) }
+            }
+            mainHandler.postDelayed(this, 500L)
+        }
+    }
+
     // Values captured from preview results / ring, shared with the ZSL thread via ringLock.
     private val ringLock = Any()
     private val ring = ArrayDeque<RingFrame>()
@@ -242,6 +297,7 @@ class Camera2Controller(
     private var pendingFormat = OutputFormat.ULTRA_HDR
     private var pendingRotation = 0
     private var pendingZoom = 1f
+    private var pendingStyle = StyleSettings()
     private var pendingExif: ExifData? = null
     private var captureInFlight = false
 
@@ -254,6 +310,7 @@ class Camera2Controller(
 
     // Process thread only.
     private var rawProcessor: RawProcessor? = null
+    private var loadedStyle: StyleSettings? = null
 
     // ----- Public API (safe from any thread) -----
 
@@ -268,6 +325,9 @@ class Camera2Controller(
     /** Called when the viewfinder surface goes away (pause). */
     fun detachPreview() {
         cameraHandler.post {
+            if (recordingSessionActive || videoRecorder.isRecording) {
+                stopRecordingInternal(reopenPreview = false)
+            }
             previewSurface = null
             generation++
             extensionsManager.close()
@@ -279,6 +339,14 @@ class Camera2Controller(
     fun shutdown() {
         cameraHandler.post {
             generation++
+            mainHandler.removeCallbacks(recordingTimer)
+            if (recordingSessionActive || videoRecorder.isRecording) {
+                recordingSessionActive = false
+                recorderSurface = null
+                videoRecorder.cancel()
+            } else {
+                videoRecorder.release()
+            }
             previewSurface = null
             extensionsManager.shutdown()
             releaseRegular()
@@ -319,15 +387,150 @@ class Camera2Controller(
 
     fun setMode(mode: CaptureMode) {
         cameraHandler.post {
-            if (mode == state.mode) return@post
+            if (recordingSessionActive || videoRecorder.isRecording) {
+                mainHandler.post { listener.onNotice("Stop recording before changing capture mode.") }
+                return@post
+            }
+            if (mode == state.mode && state.shootingMode == ShootingMode.PHOTO) return@post
             if (mode !in state.supportedModes) {
                 mainHandler.post { listener.onNotice("This camera does not support " + mode.title + ".") }
                 return@post
             }
-            publishState { it.copy(mode = mode, capturing = false) }
+            publishState { it.copy(mode = mode, shootingMode = ShootingMode.PHOTO, capturing = false) }
             pendingZsl = false
             captureInFlight = false
             openActiveMode()
+        }
+    }
+
+    fun setAudioEnabled(enabled: Boolean) {
+        publishState { it.copy(audioEnabled = enabled) }
+    }
+
+    fun setShootingMode(mode: ShootingMode) {
+        cameraHandler.post {
+            if (mode == state.shootingMode) return@post
+            if (recordingSessionActive || videoRecorder.isRecording) {
+                stopRecordingInternal(reopenPreview = false)
+            }
+            pendingZsl = false
+            captureInFlight = false
+            publishState {
+                it.copy(
+                    shootingMode = mode,
+                    capturing = false,
+                    mode = if (mode == ShootingMode.VIDEO) CaptureMode.NATURAL else it.mode
+                )
+            }
+            openActiveMode()
+        }
+    }
+
+    fun cycleVideoQuality() {
+        cameraHandler.post {
+            if (recordingSessionActive || videoRecorder.isRecording) {
+                mainHandler.post { listener.onNotice("Stop recording before changing video quality.") }
+                return@post
+            }
+            val next = state.videoQuality.next()
+            publishState { it.copy(videoQuality = next) }
+            mainHandler.post { listener.onNotice("Video quality: " + next.pill) }
+            if (state.shootingMode == ShootingMode.VIDEO) {
+                applyPreviewRequest()
+            }
+        }
+    }
+
+    fun setVideoHdr(enabled: Boolean) {
+        cameraHandler.post {
+            if (recordingSessionActive || videoRecorder.isRecording) {
+                mainHandler.post { listener.onNotice("Stop recording before toggling HDR video.") }
+                return@post
+            }
+            if (enabled && !VideoRecorderManager.supportsHevc10BitHdr()) {
+                mainHandler.post { listener.onNotice("This device does not support 10-bit HEVC HDR video.") }
+                return@post
+            }
+            publishState { it.copy(videoHdr = enabled) }
+            mainHandler.post { listener.onNotice(if (enabled) "HDR video: on" else "HDR video: off") }
+        }
+    }
+
+    fun setVideoLog(enabled: Boolean) {
+        cameraHandler.post {
+            if (recordingSessionActive || videoRecorder.isRecording) {
+                mainHandler.post { listener.onNotice("Stop recording before toggling Log video.") }
+                return@post
+            }
+            publishState { it.copy(videoLog = enabled) }
+            if (state.shootingMode == ShootingMode.VIDEO) {
+                applyPreviewRequest()
+            }
+            mainHandler.post { listener.onNotice(if (enabled) "Log profile: on" else "Log profile: off") }
+        }
+    }
+
+    fun setActionMode(enabled: Boolean) {
+        cameraHandler.post {
+            if (recordingSessionActive || videoRecorder.isRecording) {
+                mainHandler.post { listener.onNotice("Stop recording before toggling Action mode.") }
+                return@post
+            }
+            publishState { it.copy(actionMode = enabled) }
+            if (state.shootingMode == ShootingMode.VIDEO) {
+                applyPreviewRequest()
+            }
+            mainHandler.post { listener.onNotice(if (enabled) "Action stabilization: on" else "Action stabilization: off") }
+        }
+    }
+
+    fun setLocked(locked: Boolean) {
+        cameraHandler.post {
+            publishState { it.copy(locked = locked) }
+            applyPreviewRequest()
+            mainHandler.post { listener.onNotice(if (locked) "AE/AF locked" else "AE/AF unlocked") }
+        }
+    }
+
+    fun setStyle(settings: StyleSettings) {
+        cameraHandler.post {
+            val clamped = settings.copy(
+                tone = settings.tone.coerceIn(-1f, 1f),
+                warmth = settings.warmth.coerceIn(-1f, 1f)
+            )
+            publishState { it.copy(style = clamped) }
+        }
+    }
+
+    fun toggleRecording() {
+        cameraHandler.post {
+            if (recordingSessionActive || videoRecorder.isRecording || state.recording) {
+                stopRecordingInternal(reopenPreview = true)
+            } else {
+                startRecordingInternal()
+            }
+        }
+    }
+
+    fun pauseResumeRecording() {
+        cameraHandler.post {
+            if (!state.recording || !videoRecorder.isRecording) return@post
+            try {
+                if (state.recordingPaused) {
+                    videoRecorder.resume()
+                    videoStartTimeMs = SystemClock.elapsedRealtime()
+                    publishState { it.copy(recordingPaused = false) }
+                    mainHandler.removeCallbacks(recordingTimer)
+                    mainHandler.postDelayed(recordingTimer, 500L)
+                } else {
+                    videoRecorder.pause()
+                    videoAccumulatedMs += (SystemClock.elapsedRealtime() - videoStartTimeMs).coerceAtLeast(0L)
+                    mainHandler.removeCallbacks(recordingTimer)
+                    publishState { it.copy(recordingPaused = true) }
+                }
+            } catch (e: Exception) {
+                mainHandler.post { listener.onError("Could not pause or resume recording: ${e.message}") }
+            }
         }
     }
 
@@ -338,7 +541,7 @@ class Camera2Controller(
                 return@post
             }
             publishState { it.copy(flashOn = torch) }
-            if (state.mode == CaptureMode.NATURAL) {
+            if (state.shootingMode == ShootingMode.VIDEO || state.mode == CaptureMode.NATURAL) {
                 applyPreviewRequest()
             } else {
                 extensionsManager.setTorch(torch)
@@ -438,7 +641,7 @@ class Camera2Controller(
             return
         }
         val mode = state.mode
-        if (mode != CaptureMode.NATURAL) {
+        if (state.shootingMode == ShootingMode.PHOTO && mode != CaptureMode.NATURAL) {
             releaseRegular()
             val id = logicalRearId.ifEmpty { findLogicalRearId() ?: return }
             extensionsManager.open(id, surface, mode)
@@ -609,8 +812,14 @@ class Camera2Controller(
         val clamped = zoom.coerceIn(state.minZoom, state.maxZoom)
         val lens = pickLensForZoom(clamped) ?: return
         val sameLens = lens.id == openCameraId
+        if (recordingSessionActive || videoRecorder.isRecording) {
+            cameraZoom = (clamped / lensBaseZoom).coerceAtLeast(1f)
+            publishState { it.copy(zoomRatio = clamped) }
+            applyPreviewRequest()
+            return
+        }
         publishState { it.copy(zoomRatio = clamped, selectedLensId = lens.id) }
-        if (state.mode != CaptureMode.NATURAL) {
+        if (state.shootingMode == ShootingMode.PHOTO && state.mode != CaptureMode.NATURAL) {
             extensionsManager.setZoom(clamped)
             return
         }
@@ -631,7 +840,9 @@ class Camera2Controller(
     ) {
         val characteristics = manager.getCameraCharacteristics(cameraId)
         val caps = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
-        if (!caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)) {
+        if (state.shootingMode == ShootingMode.PHOTO &&
+            !caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
+        ) {
             mainHandler.post { listener.onError("This lens does not support RAW capture.") }
             return
         }
@@ -644,6 +855,24 @@ class Camera2Controller(
         awbModes = characteristics.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES)
         noiseModes = characteristics.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
         edgeModes = characteristics.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+        videoStabilizationModes = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)
+        opticalStabilizationModes = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: IntArray(0)
+        tonemapModes = characteristics.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0)
+        availableFpsRanges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
+        dynamicRangeProfiles = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
+        } else {
+            null
+        }
+        supportsHlg10 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            dynamicRangeProfiles?.supportedProfiles?.contains(DynamicRangeProfiles.HLG10) == true
+        } else {
+            false
+        }
+        val canVideoHdr = supportsHlg10 && VideoRecorderManager.supportsHevc10BitHdr()
+        val canActionMode = videoStabilizationModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                videoStabilizationModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION))
         val exposureRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
         val sensitivityRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
         val ecRange = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
@@ -676,7 +905,11 @@ class Camera2Controller(
                 minFocusDistance = 0f,
                 maxFocusDistance = max(maxFocus, 0f),
                 supportsFlash = hasFlash,
-                supportedModes = supportedModes
+                supportedModes = supportedModes,
+                supportsVideoHdr = canVideoHdr,
+                videoHdr = if (canVideoHdr) it.videoHdr else false,
+                supportsActionMode = canActionMode,
+                actionMode = if (canActionMode) it.actionMode else false
             )
         }
 
@@ -685,15 +918,25 @@ class Camera2Controller(
             mainHandler.post { listener.onError("The camera did not report its supported sizes.") }
             return
         }
-        val previewSize = choosePreviewSize(map.getOutputSizes(android.graphics.SurfaceTexture::class.java))
-        val rawSize = map.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height }
-        if (rawSize == null) {
-            mainHandler.post { listener.onError("This camera did not report a RAW size.") }
-            return
+        supportedVideoSizes = map.getOutputSizes(MediaRecorder::class.java) ?: emptyArray()
+        val previewSize = choosePreviewSize(
+            map.getOutputSizes(android.graphics.SurfaceTexture::class.java),
+            forVideo = state.shootingMode == ShootingMode.VIDEO
+        )
+        val rawSurface: Surface? = if (state.shootingMode == ShootingMode.PHOTO) {
+            val rawSize = map.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height }
+            if (rawSize == null) {
+                mainHandler.post { listener.onError("This camera did not report a RAW size.") }
+                return
+            }
+            val reader = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, RAW_MAX_IMAGES)
+            reader.setOnImageAvailableListener({ r -> onRawImageAvailable(gen, r) }, zslHandler)
+            rawReader = reader
+            reader.surface
+        } else {
+            rawReader = null
+            null
         }
-        val reader = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, RAW_MAX_IMAGES)
-        reader.setOnImageAvailableListener({ r -> onRawImageAvailable(gen, r) }, zslHandler)
-        rawReader = reader
 
         try {
             manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
@@ -703,7 +946,7 @@ class Camera2Controller(
                         return
                     }
                     cameraDevice = camera
-                    createSession(gen, camera, previewTarget, reader.surface, previewSize)
+                    createSession(gen, camera, previewTarget, rawSurface, previewSize)
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
@@ -735,24 +978,29 @@ class Camera2Controller(
         gen: Int,
         camera: CameraDevice,
         previewTarget: Surface,
-        rawSurface: Surface,
+        rawSurface: Surface?,
         previewSize: Size
     ) {
         try {
+            val outputs = ArrayList<OutputConfiguration>()
             val previewConfig = OutputConfiguration(previewTarget)
-            val rawConfig = OutputConfiguration(rawSurface)
-            // Bind the surface to the selected physical rear sub-camera when it differs
-            // from the logical camera, so each stream comes from that physical sensor.
-            val openId = openCameraId
-            val boundPhysical = lensToCameraId[openId] ?: openId
-            if (boundPhysical.isNotEmpty() && boundPhysical != logicalRearId) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    rawConfig.setPhysicalCameraId(boundPhysical)
+            outputs += previewConfig
+            if (rawSurface != null) {
+                val rawConfig = OutputConfiguration(rawSurface)
+                // Bind the surface to the selected physical rear sub-camera when it differs
+                // from the logical camera, so each stream comes from that physical sensor.
+                val openId = openCameraId
+                val boundPhysical = lensToCameraId[openId] ?: openId
+                if (boundPhysical.isNotEmpty() && boundPhysical != logicalRearId) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        rawConfig.setPhysicalCameraId(boundPhysical)
+                    }
                 }
+                outputs += rawConfig
             }
             val configuration = SessionConfiguration(
                 SessionConfiguration.SESSION_REGULAR,
-                listOf(previewConfig, rawConfig),
+                outputs,
                 executor,
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
@@ -784,13 +1032,18 @@ class Camera2Controller(
         camera: CameraDevice,
         session: CameraCaptureSession,
         previewTarget: Surface,
-        rawSurface: Surface,
+        rawSurface: Surface?,
         previewSize: Size
     ) {
         try {
-            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            val template = if (state.shootingMode == ShootingMode.VIDEO) {
+                CameraDevice.TEMPLATE_RECORD
+            } else {
+                CameraDevice.TEMPLATE_PREVIEW
+            }
+            val builder = camera.createCaptureRequest(template)
             builder.addTarget(previewTarget)
-            builder.addTarget(rawSurface)
+            if (rawSurface != null) builder.addTarget(rawSurface)
             val callback = object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(
                     s: CameraCaptureSession,
@@ -868,6 +1121,54 @@ class Camera2Controller(
             }
             builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
 
+            val isVideo = state.shootingMode == ShootingMode.VIDEO
+            if (isVideo) {
+                pickVideoFpsRange(state.videoQuality.fps)?.let {
+                    builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
+                }
+                if (state.actionMode) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        videoStabilizationModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION)
+                    ) {
+                        builder.set(
+                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+                        )
+                    } else if (videoStabilizationModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)) {
+                        builder.set(
+                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                        )
+                    }
+                    if (opticalStabilizationModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
+                        builder.set(
+                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                        )
+                    }
+                } else {
+                    if (videoStabilizationModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)) {
+                        builder.set(
+                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                        )
+                    }
+                    if (opticalStabilizationModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
+                        builder.set(
+                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                        )
+                    }
+                }
+                if (state.videoLog && tonemapModes.contains(CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE)) {
+                    val curve = buildLogTonemapCurve()
+                    builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE)
+                    builder.set(CaptureRequest.TONEMAP_CURVE, curve)
+                } else if (tonemapModes.contains(CaptureRequest.TONEMAP_MODE_FAST)) {
+                    builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_FAST)
+                }
+            }
+
             // Tap-to-focus / metering regions.
             val region = meteringRect()
             if (region != null) {
@@ -881,6 +1182,8 @@ class Camera2Controller(
             val manual = state.manual
             if (manual.enabled) {
                 builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
+                builder.set(CaptureRequest.CONTROL_AWB_LOCK, false)
                 builder.set(CaptureRequest.SENSOR_SENSITIVITY, manual.iso)
                 builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, manual.exposureTimeNs)
                 builder.set(CaptureRequest.SENSOR_FRAME_DURATION, max(latestFrameDurationNs, manual.exposureTimeNs))
@@ -898,11 +1201,22 @@ class Camera2Controller(
                 }
             } else {
                 builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                builder.set(CaptureRequest.CONTROL_AE_LOCK, state.locked)
+                builder.set(CaptureRequest.CONTROL_AWB_LOCK, state.locked)
                 builder.set(
                     CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
                     state.exposureCompensation.coerceIn(state.minExposureCompensation, state.maxExposureCompensation)
                 )
-                if (afModes?.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) == true) {
+                val preferredAf = if (state.locked) {
+                    CaptureRequest.CONTROL_AF_MODE_AUTO
+                } else if (isVideo) {
+                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                } else {
+                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                }
+                if (afModes?.contains(preferredAf) == true) {
+                    builder.set(CaptureRequest.CONTROL_AF_MODE, preferredAf)
+                } else if (afModes?.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) == true) {
                     builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 }
                 if (awbModes?.contains(CaptureRequest.CONTROL_AWB_MODE_AUTO) == true) {
@@ -914,6 +1228,220 @@ class Camera2Controller(
         } catch (e: Exception) {
             // The next preview frame or capture reports a real failure.
         }
+    }
+
+    private fun startRecordingInternal() {
+        if (videoSaving) {
+            mainHandler.post { listener.onNotice("Still saving the previous video. Please wait.") }
+            return
+        }
+        val device = cameraDevice
+        val preview = previewSurface
+        if (device == null || preview == null || !preview.isValid) {
+            mainHandler.post { listener.onError("The camera is not ready to record video.") }
+            return
+        }
+        val requestedQuality = state.videoQuality
+        val resolvedQuality = resolveVideoQuality(requestedQuality)
+        if (resolvedQuality != requestedQuality) {
+            publishState { it.copy(videoQuality = resolvedQuality) }
+            mainHandler.post {
+                listener.onNotice("Using ${resolvedQuality.pill} (${requestedQuality.pill} is not supported on this lens).")
+            }
+        }
+        val tryHdr = state.videoHdr && supportsHlg10 && VideoRecorderManager.supportsHevc10BitHdr()
+        startRecordingSession(device, preview, resolvedQuality, tryHdr, allowSdrFallback = tryHdr)
+    }
+
+    private fun startRecordingSession(
+        device: CameraDevice,
+        preview: Surface,
+        quality: VideoQuality,
+        useHdr: Boolean,
+        allowSdrFallback: Boolean
+    ) {
+        val gen = generation
+        val recSurface: Surface = try {
+            videoRecorder.prepare(
+                quality = quality,
+                hdr = useHdr,
+                log = state.videoLog,
+                orientationHint = jpegOrientation(),
+                withAudio = state.audioEnabled
+            )
+        } catch (e: Exception) {
+            if (allowSdrFallback) {
+                startRecordingSession(device, preview, quality, useHdr = false, allowSdrFallback = false)
+                return
+            }
+            mainHandler.post { listener.onError("Could not prepare video recording: ${e.message}") }
+            return
+        }
+        recorderSurface = recSurface
+        try {
+            captureSession?.close()
+        } catch (ignored: Exception) {
+            // Closing the preview-only session before opening the recording session.
+        }
+        captureSession = null
+        try {
+            val previewConfig = OutputConfiguration(preview)
+            val recConfig = OutputConfiguration(recSurface)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && useHdr && videoRecorder.isHdrOutput) {
+                recConfig.dynamicRangeProfile = DynamicRangeProfiles.HLG10
+            }
+            val configuration = SessionConfiguration(
+                SessionConfiguration.SESSION_REGULAR,
+                listOf(previewConfig, recConfig),
+                executor,
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        if (gen != generation) {
+                            session.close()
+                            videoRecorder.release()
+                            recorderSurface = null
+                            return
+                        }
+                        captureSession = session
+                        try {
+                            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+                            builder.addTarget(preview)
+                            builder.addTarget(recSurface)
+                            val callback = previewCallback ?: object : CameraCaptureSession.CaptureCallback() {}
+                            previewBuilder = builder
+                            previewCallback = callback
+                            applyPreviewRequest()
+                            videoRecorder.start()
+                            recordingSessionActive = true
+                            videoStartTimeMs = SystemClock.elapsedRealtime()
+                            videoAccumulatedMs = 0L
+                            publishState {
+                                it.copy(
+                                    recording = true,
+                                    recordingPaused = false,
+                                    recordingElapsedSec = 0
+                                )
+                            }
+                            mainHandler.removeCallbacks(recordingTimer)
+                            mainHandler.postDelayed(recordingTimer, 500L)
+                            mainHandler.post { listener.onNotice("Recording video…") }
+                        } catch (e: Exception) {
+                            videoRecorder.release()
+                            recorderSurface = null
+                            recordingSessionActive = false
+                            if (allowSdrFallback) {
+                                startRecordingSession(device, preview, quality, useHdr = false, allowSdrFallback = false)
+                            } else {
+                                mainHandler.post { listener.onError("Could not start video recording: ${e.message}") }
+                                openRegular()
+                            }
+                        }
+                    }
+
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        videoRecorder.release()
+                        recorderSurface = null
+                        recordingSessionActive = false
+                        if (gen != generation) return
+                        if (allowSdrFallback) {
+                            mainHandler.post { listener.onNotice("HDR video unavailable on this lens; switching to SDR.") }
+                            startRecordingSession(device, preview, quality, useHdr = false, allowSdrFallback = false)
+                        } else {
+                            mainHandler.post { listener.onError("Could not start the video recording session.") }
+                            openRegular()
+                        }
+                    }
+                }
+            )
+            device.createCaptureSession(configuration)
+        } catch (e: Exception) {
+            videoRecorder.release()
+            recorderSurface = null
+            recordingSessionActive = false
+            if (allowSdrFallback) {
+                startRecordingSession(device, preview, quality, useHdr = false, allowSdrFallback = false)
+            } else {
+                mainHandler.post { listener.onError("Could not create video session: ${e.message}") }
+                openRegular()
+            }
+        }
+    }
+
+    private fun stopRecordingInternal(reopenPreview: Boolean) {
+        mainHandler.removeCallbacks(recordingTimer)
+        val wasRecording = recordingSessionActive || videoRecorder.isRecording
+        recordingSessionActive = false
+        recorderSurface = null
+        publishState {
+            it.copy(
+                recording = false,
+                recordingPaused = false,
+                recordingElapsedSec = 0
+            )
+        }
+        try {
+            captureSession?.stopRepeating()
+            captureSession?.abortCaptures()
+        } catch (ignored: Exception) {
+            // Session may already be closing.
+        }
+        if (wasRecording) {
+            videoSaving = true
+            processHandler.post {
+                try {
+                    val uri = videoRecorder.stopAndSave()
+                    val thumb = runBlocking { MediaSaver.loadThumbnail(context, uri) }
+                    mainHandler.post { listener.onCaptureSaved(uri.toString(), thumb) }
+                } catch (e: Exception) {
+                    mainHandler.post { listener.onCaptureFailed("Saving the video failed: ${e.message}") }
+                } finally {
+                    videoSaving = false
+                }
+            }
+        } else {
+            videoRecorder.release()
+        }
+        if (reopenPreview && previewSurface?.isValid == true) {
+            openRegular()
+        }
+    }
+
+    private fun resolveVideoQuality(requested: VideoQuality): VideoQuality {
+        if (supportedVideoSizes.isEmpty()) return requested
+        fun supports(q: VideoQuality): Boolean {
+            val sizeOk = supportedVideoSizes.any { it.width == q.width && it.height == q.height }
+            val fpsOk = availableFpsRanges.isEmpty() || availableFpsRanges.any { it.upper >= q.fps }
+            return sizeOk && fpsOk
+        }
+        if (supports(requested)) return requested
+        for (candidate in listOf(VideoQuality.UHD_30, VideoQuality.FHD_30)) {
+            if (supports(candidate)) return candidate
+        }
+        return VideoQuality.FHD_30
+    }
+
+    private fun pickVideoFpsRange(targetFps: Int): Range<Int>? {
+        if (availableFpsRanges.isEmpty()) return null
+        return availableFpsRanges.firstOrNull { it.lower == targetFps && it.upper == targetFps }
+            ?: availableFpsRanges.filter { it.upper == targetFps }.maxByOrNull { it.lower }
+            ?: availableFpsRanges.filter { it.upper >= targetFps }.minByOrNull { it.upper - targetFps }
+            ?: availableFpsRanges.maxByOrNull { it.upper }
+    }
+
+    private fun buildLogTonemapCurve(): TonemapCurve {
+        // Gentle flat/log-like curve: lifted shadows, soft highlights.
+        val curve = floatArrayOf(
+            0.000f, 0.055f,
+            0.125f, 0.210f,
+            0.250f, 0.350f,
+            0.375f, 0.470f,
+            0.500f, 0.580f,
+            0.625f, 0.675f,
+            0.750f, 0.760f,
+            0.875f, 0.840f,
+            1.000f, 0.920f
+        )
+        return TonemapCurve(curve, curve, curve)
     }
 
     private fun bestMode(available: IntArray, preferred: Int, fallback: Int): Int {
@@ -967,6 +1495,9 @@ class Camera2Controller(
 
     private fun releaseRegular() {
         cameraHandler.removeCallbacks(zslTimeout)
+        mainHandler.removeCallbacks(recordingTimer)
+        recordingSessionActive = false
+        recorderSurface = null
         try {
             captureSession?.close()
         } catch (ignored: Exception) {
@@ -1114,6 +1645,7 @@ class Camera2Controller(
         pendingFormat = state.format
         pendingRotation = jpegOrientation()
         pendingZoom = cameraZoom.coerceAtLeast(1f)
+        pendingStyle = state.style
         pendingExif = ExifData(
             focalLengthMm = lensFocalMm,
             aperture = lensAperture,
@@ -1150,6 +1682,7 @@ class Camera2Controller(
         val format = pendingFormat
         val rotation = pendingRotation
         val zoom = pendingZoom
+        val style = pendingStyle
         val exif = pendingExif ?: ExifData(lensFocalMm, lensAperture, latestIso, latestExposureNs, "Rear")
         val cfa = cfaArrangement
         val white = whiteLevel
@@ -1157,7 +1690,7 @@ class Camera2Controller(
         val ccm = snapshot[ZSL_FRAMES / 2].second.ccm
         val blackAvg = snapshot[ZSL_FRAMES / 2].second.black.average().toFloat()
         processHandler.post {
-            processSnapshot(snapshot, format, rotation, zoom, exif, cfa, white, blackAvg, wbGains, ccm)
+            processSnapshot(snapshot, format, rotation, zoom, style, exif, cfa, white, blackAvg, wbGains, ccm)
         }
     }
 
@@ -1171,18 +1704,27 @@ class Camera2Controller(
 
     // ----- Processing (process thread) -----
 
-    private fun processor(): RawProcessor? {
+    private fun processor(style: StyleSettings): RawProcessor? {
         var p = rawProcessor
         if (p == null) {
             p = try {
                 RawProcessor().also { proc ->
-                    proc.loadLut(CubeLut.identity())
+                    proc.loadLut(StyleShader.buildLut(style))
+                    loadedStyle = style
                 }
             } catch (e: Throwable) {
                 mainHandler.post { listener.onCaptureFailed("The RAW processor could not start: ${e.message}") }
                 return null
             }
             rawProcessor = p
+        } else if (loadedStyle != style) {
+            try {
+                p.loadLut(StyleShader.buildLut(style))
+                loadedStyle = style
+            } catch (e: Throwable) {
+                p.loadLut(CubeLut.identity())
+                loadedStyle = null
+            }
         }
         return p
     }
@@ -1192,6 +1734,7 @@ class Camera2Controller(
         format: OutputFormat,
         rotation: Int,
         zoom: Float,
+        style: StyleSettings,
         exif: ExifData,
         cfa: Int,
         white: Int,
@@ -1227,7 +1770,7 @@ class Camera2Controller(
                     runBlocking { MediaSaver.saveDng(context, dng) }
                 }
                 OutputFormat.JPEG, OutputFormat.ULTRA_HDR -> {
-                    val proc = processor() ?: throw IllegalStateException("RAW processor is not ready.")
+                    val proc = processor(style) ?: throw IllegalStateException("RAW processor is not ready.")
                     val frames = Array(ZSL_FRAMES) { index ->
                         val (ringFrame, meta) = snapshot[index]
                         ringFrame.data.position(0)
@@ -1284,12 +1827,15 @@ class Camera2Controller(
         mainHandler.post { listener.onStateChanged(next) }
     }
 
-    private fun choosePreviewSize(sizes: Array<Size>?): Size {
-        if (sizes == null || sizes.isEmpty()) return Size(1920, 1440)
-        val capped = sizes.filter { it.width <= 4096 && it.height <= 3072 }
+    private fun choosePreviewSize(sizes: Array<Size>?, forVideo: Boolean = false): Size {
+        if (sizes == null || sizes.isEmpty()) return if (forVideo) Size(1920, 1080) else Size(1920, 1440)
+        val targetAspect = if (forVideo) 16f / 9f else 4f / 3f
+        val maxW = if (forVideo) 1920 else 4096
+        val maxH = if (forVideo) 1080 else 3072
+        val capped = sizes.filter { it.width <= maxW && it.height <= maxH }
         val pool = if (capped.isNotEmpty()) capped else sizes.toList()
         return pool.sortedWith(
-            compareBy<Size> { abs(aspect(it) - 4f / 3f) }
+            compareBy<Size> { abs(aspect(it) - targetAspect) }
                 .thenByDescending { it.width.toLong() * it.height }
         ).first()
     }

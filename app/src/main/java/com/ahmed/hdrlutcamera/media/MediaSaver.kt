@@ -117,10 +117,72 @@ object MediaSaver {
         )
     }
 
-    /** Loads a small square thumbnail of a saved photo for the last-thumbnail button. */
+    /** Saves a recorded video file to Movies/HDR LUT Camera in MediaStore. */
+    suspend fun saveVideo(
+        context: Context,
+        source: File,
+        displayName: String,
+        mimeType: String,
+        dateTakenMs: Long,
+        durationMs: Long,
+        width: Int,
+        height: Int
+    ): Uri = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        } else {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        }
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Video.Media.MIME_TYPE, mimeType)
+            put(MediaStore.Video.Media.DATE_TAKEN, dateTakenMs)
+            put(MediaStore.Video.Media.DURATION, durationMs)
+            if (width > 0) put(MediaStore.Video.Media.WIDTH, width)
+            if (height > 0) put(MediaStore.Video.Media.HEIGHT, height)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/" + ALBUM)
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+        }
+        val uri = resolver.insert(collection, values)
+            ?: throw IOException("MediaStore did not return a new video entry")
+        try {
+            val out = resolver.openOutputStream(uri)
+                ?: throw IOException("MediaStore did not open an output stream")
+            out.use { output ->
+                source.inputStream().use { input ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val done = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+                resolver.update(uri, done, null, null)
+            }
+            return@withContext uri
+        } catch (e: Exception) {
+            try {
+                resolver.delete(uri, null, null)
+            } catch (ignored: Exception) {
+                // Report the original failure.
+            }
+            throw e
+        }
+    }
+
+    /** Loads a small square thumbnail of a saved photo or video for the last-thumbnail button. */
     suspend fun loadThumbnail(context: Context, uri: Uri, size: Int = 256): Bitmap? =
         withContext(Dispatchers.IO) {
             try {
+                val mime = context.contentResolver.getType(uri)
+                if (mime?.startsWith("video/") == true && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    return@withContext try {
+                        context.contentResolver.loadThumbnail(uri, android.util.Size(size, size), null)
+                    } catch (e: Exception) {
+                        null
+                    }
+                }
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 context.contentResolver.openInputStream(uri)?.use {
                     BitmapFactory.decodeStream(it, null, bounds)

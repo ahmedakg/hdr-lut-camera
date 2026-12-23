@@ -15,6 +15,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.Slider
@@ -37,7 +39,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,9 +56,12 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.ahmed.hdrlutcamera.PhotoStyle
+import com.ahmed.hdrlutcamera.StyleSettings
 import com.ahmed.hdrlutcamera.camera.CameraState
 import com.ahmed.hdrlutcamera.camera.CaptureMode
 import com.ahmed.hdrlutcamera.camera.ManualControls
+import com.ahmed.hdrlutcamera.camera.ShootingMode
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.log10
@@ -68,33 +72,49 @@ interface CameraActions {
     fun onShutter()
     fun onToggleFlash()
     fun onCycleFormat()
+    fun onCycleVideoQuality()
+    fun onToggleVideoHdr()
+    fun onToggleVideoLog()
+    fun onToggleActionMode()
+    fun onToggleLock()
+    fun onPauseResumeRecording()
     fun onSelectZoom(ratio: Float)
     fun onZoomBy(factor: Float)
     fun onFocus(nx: Float, ny: Float)
     fun onExposureCompensation(index: Int)
     fun onSetManual(controls: ManualControls)
     fun onSetManualEnabled(enabled: Boolean)
-    fun onSetMode(mode: CaptureMode)
+    fun onSetCaptureMode(mode: CaptureMode)
+    fun onSetShootingMode(mode: ShootingMode)
+    fun onSetStyle(settings: StyleSettings)
     fun onToggleZebra()
     fun onTogglePeaking()
     fun onToggleHistogram()
 }
 
 private val ACCENT = Color(0xFFFFD60A)
+private val RECORD_RED = Color(0xFFFF3B30)
 private val PANEL = Color(0x99000000)
 private val LENS_PRESETS = listOf(0.5f, 1f, 2f, 5f)
 private val TIMER_OPTIONS = listOf(0, 3, 10)
+
+private enum class DrawerTab { MANUAL, STYLES }
 
 /**
  * Minimalist iPhone-style camera screen.
  *
  * Layout:
- *  - Top bar: flash, format pill (RAW / JPEG_R / BURST), timer, grid, histogram, mode chips.
+ *  - Top bar:
+ *      PHOTO: flash, format pill (RAW / JPEG_R / BURST), timer, grid, histogram, lock, mode chips.
+ *      VIDEO: flash/torch, quality pill (4K30 / 4K60 / 1080P), HDR, LOG, ACTION, histogram, lock.
+ *    While recording, a red timer badge (MM:SS) appears beneath the top bar.
  *  - Viewfinder: pinch-to-zoom, tap-to-focus with a reticle and a vertical exposure slider,
  *    live histogram, optional grid.
- *  - Bottom bar: 0.5x / 1x / 2x / 5x lens pills, haptic shutter, last thumbnail.
- *  - Swipe up (or tap the handle) opens the manual drawer: ISO, shutter speed, focus
- *    distance, white balance, zebra, focus peaking.
+ *  - Bottom drawer (above the bottom bar): swipe up or tap the handle / M / STYLE button for
+ *    Manual controls (ISO, shutter, focus, WB, zebra, peaking, histogram) or Photographic Styles
+ *    (presets + Tone & Warmth sliders).
+ *  - Bottom bar: 0.5x / 1x / 2x / 5x lens pills, PHOTO/VIDEO switch, haptic shutter (or red
+ *    record/stop button), last thumbnail, and M (or Pause/Resume while recording).
  */
 @Composable
 fun CameraScreen(
@@ -104,7 +124,7 @@ fun CameraScreen(
     actions: CameraActions
 ) {
     val haptic = LocalHapticFeedback.current
-    val scope = rememberCoroutineScope()
+    val isVideo = state.shootingMode == ShootingMode.VIDEO
 
     var gridOn by remember { mutableStateOf(false) }
     var timerIndex by remember { mutableStateOf(0) }
@@ -112,6 +132,7 @@ fun CameraScreen(
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
     var viewSize by remember { mutableStateOf(Size.Zero) }
     var drawerOpen by remember { mutableStateOf(false) }
+    var drawerTab by remember { mutableStateOf(DrawerTab.MANUAL) }
     var shutterPressed by remember { mutableStateOf(false) }
 
     val shutterScale by animateFloatAsState(
@@ -132,10 +153,16 @@ fun CameraScreen(
         }
     }
 
+    LaunchedEffect(state.recording) {
+        if (state.recording) {
+            drawerOpen = false
+        }
+    }
+
     fun fireShutter() {
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         shutterPressed = true
-        val delaySeconds = TIMER_OPTIONS[timerIndex]
+        val delaySeconds = if (isVideo || state.recording) 0 else TIMER_OPTIONS[timerIndex]
         if (delaySeconds > 0) {
             countdown = delaySeconds
         } else {
@@ -176,7 +203,7 @@ fun CameraScreen(
                     histogram = state.histogram,
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .padding(start = 14.dp, top = 86.dp)
+                        .padding(start = 14.dp, top = 96.dp)
                 )
             }
             focusPoint?.let { point ->
@@ -206,12 +233,15 @@ fun CameraScreen(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
-                .padding(top = 12.dp, start = 10.dp, end = 10.dp)
+                .padding(top = 12.dp, start = 10.dp, end = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 PillButton(
                     text = "⚡",
@@ -219,20 +249,63 @@ fun CameraScreen(
                     enabled = state.supportsFlash,
                     onClick = { actions.onToggleFlash() }
                 )
-                PillButton(text = state.format.pill, selected = true, onClick = { actions.onCycleFormat() })
+                if (isVideo) {
+                    PillButton(
+                        text = state.videoQuality.pill,
+                        selected = true,
+                        enabled = !state.recording,
+                        onClick = { actions.onCycleVideoQuality() }
+                    )
+                    PillButton(
+                        text = "HDR",
+                        selected = state.videoHdr,
+                        enabled = !state.recording && state.supportsVideoHdr,
+                        onClick = { actions.onToggleVideoHdr() }
+                    )
+                    PillButton(
+                        text = "LOG",
+                        selected = state.videoLog,
+                        enabled = !state.recording,
+                        onClick = { actions.onToggleVideoLog() }
+                    )
+                    PillButton(
+                        text = "ACTION",
+                        selected = state.actionMode,
+                        enabled = !state.recording && state.supportsActionMode,
+                        onClick = { actions.onToggleActionMode() }
+                    )
+                } else {
+                    PillButton(
+                        text = state.format.pill,
+                        selected = true,
+                        onClick = { actions.onCycleFormat() }
+                    )
+                    PillButton(
+                        text = if (TIMER_OPTIONS[timerIndex] == 0) "TIMER" else "${TIMER_OPTIONS[timerIndex]}s",
+                        selected = TIMER_OPTIONS[timerIndex] > 0,
+                        onClick = { timerIndex = (timerIndex + 1) % TIMER_OPTIONS.size }
+                    )
+                    PillButton(text = "GRID", selected = gridOn, onClick = { gridOn = !gridOn })
+                }
                 PillButton(
-                    text = if (TIMER_OPTIONS[timerIndex] == 0) "TIMER" else "${TIMER_OPTIONS[timerIndex]}s",
-                    selected = TIMER_OPTIONS[timerIndex] > 0,
-                    onClick = { timerIndex = (timerIndex + 1) % TIMER_OPTIONS.size }
+                    text = "LOCK",
+                    selected = state.locked,
+                    onClick = { actions.onToggleLock() }
                 )
-                PillButton(text = "GRID", selected = gridOn, onClick = { gridOn = !gridOn })
                 PillButton(
                     text = "HIST",
                     selected = state.histogramEnabled,
                     onClick = { actions.onToggleHistogram() }
                 )
             }
-            if (state.supportedModes.size > 1) {
+
+            if (state.recording) {
+                Spacer(modifier = Modifier.height(8.dp))
+                RecordingBadge(
+                    elapsedSec = state.recordingElapsedSec,
+                    paused = state.recordingPaused
+                )
+            } else if (!isVideo && state.supportedModes.size > 1) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -253,7 +326,7 @@ fun CameraScreen(
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(12.dp))
-                                .clickable { actions.onSetMode(mode) }
+                                .clickable { actions.onSetCaptureMode(mode) }
                                 .padding(horizontal = 10.dp, vertical = 6.dp)
                         )
                     }
@@ -261,49 +334,49 @@ fun CameraScreen(
             }
         }
 
-        // ----- Manual drawer (swipe up from the bottom or tap the handle) -----
+        // ----- Bottom bar + swipe-up drawer -----
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(bottom = 0.dp),
+                .padding(bottom = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            AnimatedVisibility(visible = drawerOpen) {
-                ManualDrawer(state = state, actions = actions)
-            }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .draggable(
-                        state = rememberDraggableState { delta ->
-                            if (delta < -18f) drawerOpen = true
-                            if (delta > 18f) drawerOpen = false
-                        },
-                        orientation = Orientation.Vertical
-                    )
-                    .pointerInput(Unit) { detectTapGestures { drawerOpen = !drawerOpen } }
-                    .padding(vertical = 6.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Box(
-                    modifier = Modifier
-                        .width(44.dp)
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(Color(0x88FFFFFF))
+            AnimatedVisibility(visible = drawerOpen && !state.recording) {
+                ControlDrawer(
+                    state = state,
+                    activeTab = drawerTab,
+                    onSelectTab = { drawerTab = it },
+                    actions = actions
                 )
             }
-        }
 
-        // ----- Bottom bar -----
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .padding(bottom = 26.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
+            // Drawer handle.
+            if (!state.recording) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .draggable(
+                            state = rememberDraggableState { delta ->
+                                if (delta < -18f) drawerOpen = true
+                                if (delta > 18f) drawerOpen = false
+                            },
+                            orientation = Orientation.Vertical
+                        )
+                        .pointerInput(Unit) { detectTapGestures { drawerOpen = !drawerOpen } }
+                        .padding(vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(44.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(Color(0x88FFFFFF))
+                    )
+                }
+            }
+
             // Lens pills: 0.5x / 1x / 2x / 5x.
             Row(
                 modifier = Modifier
@@ -338,14 +411,42 @@ fun CameraScreen(
                     )
                 }
             }
-            Spacer(modifier = Modifier.height(16.dp))
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // PHOTO / VIDEO mode switcher.
+            if (!state.recording) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(20.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    for (mode in ShootingMode.entries) {
+                        val selected = mode == state.shootingMode
+                        Text(
+                            text = mode.label,
+                            color = if (selected) ACCENT else Color(0xCCFFFFFF),
+                            fontSize = 12.sp,
+                            letterSpacing = 1.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    actions.onSetShootingMode(mode)
+                                }
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 34.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                // Last thumbnail.
+                // Last thumbnail (or quick Styles toggle when idle).
                 Box(
                     modifier = Modifier
                         .size(52.dp)
@@ -358,14 +459,14 @@ fun CameraScreen(
                     if (thumb != null) {
                         Image(
                             bitmap = thumb.asImageBitmap(),
-                            contentDescription = "Last photo",
+                            contentDescription = "Last capture",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()
                         )
                     }
                 }
 
-                // Haptic shutter button with instant press animation.
+                // Haptic shutter / video record-stop button with instant press animation.
                 Box(
                     modifier = Modifier
                         .size(76.dp)
@@ -374,9 +475,9 @@ fun CameraScreen(
                             scaleY = shutterScale
                         }
                         .clip(CircleShape)
-                        .background(Color.White)
-                        .border(4.dp, Color(0xCCFFFFFF), CircleShape)
-                        .pointerInput(Unit) {
+                        .background(Color.Transparent)
+                        .border(4.dp, Color(0xEEFFFFFF), CircleShape)
+                        .pointerInput(isVideo, state.recording) {
                             detectTapGestures(
                                 onPress = {
                                     shutterPressed = true
@@ -388,31 +489,57 @@ fun CameraScreen(
                         },
                     contentAlignment = Alignment.Center
                 ) {
+                    val innerSize = if (state.recording) 30.dp else 60.dp
+                    val innerShape = if (state.recording) RoundedCornerShape(7.dp) else CircleShape
+                    val innerColor = when {
+                        isVideo -> RECORD_RED
+                        state.capturing -> ACCENT
+                        else -> Color.White
+                    }
                     Box(
                         modifier = Modifier
-                            .size(60.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (state.capturing) Color(0xFFFFD60A) else Color.White
-                            )
+                            .size(innerSize)
+                            .clip(innerShape)
+                            .background(innerColor)
                     )
                 }
 
-                // Quick manual toggle placeholder keeps the shutter centred.
-                Box(
-                    modifier = Modifier
-                        .size(52.dp)
-                        .clip(CircleShape)
-                        .background(PANEL)
-                        .clickable { drawerOpen = !drawerOpen },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = if (state.manual.enabled) "M" else "M",
-                        color = if (state.manual.enabled) ACCENT else Color.White,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                // Pause/Resume while recording, or quick Manual/Styles drawer button when idle.
+                if (state.recording) {
+                    Box(
+                        modifier = Modifier
+                            .size(52.dp)
+                            .clip(CircleShape)
+                            .background(PANEL)
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                actions.onPauseResumeRecording()
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (state.recordingPaused) "▶" else "⏸",
+                            color = ACCENT,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(52.dp)
+                            .clip(CircleShape)
+                            .background(PANEL)
+                            .clickable { drawerOpen = !drawerOpen },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (drawerTab == DrawerTab.STYLES) "S" else "M",
+                            color = if (state.manual.enabled || drawerOpen) ACCENT else Color.White,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
         }
@@ -426,9 +553,14 @@ private fun PillButton(
     enabled: Boolean = true,
     onClick: () -> Unit
 ) {
+    val textColor = when {
+        !enabled -> Color(0x66FFFFFF)
+        selected -> ACCENT
+        else -> Color.White
+    }
     Text(
         text = text,
-        color = if (selected) ACCENT else Color.White,
+        color = textColor,
         fontSize = 12.sp,
         fontWeight = FontWeight.Bold,
         modifier = Modifier
@@ -437,6 +569,34 @@ private fun PillButton(
             .clickable(enabled = enabled) { onClick() }
             .padding(horizontal = 11.dp, vertical = 8.dp)
     )
+}
+
+@Composable
+private fun RecordingBadge(elapsedSec: Int, paused: Boolean) {
+    val minutes = elapsedSec / 60
+    val seconds = elapsedSec % 60
+    val label = String.format(java.util.Locale.US, "%02d:%02d", minutes, seconds)
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (paused) PANEL else RECORD_RED)
+            .padding(horizontal = 12.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(if (paused) ACCENT else Color.White)
+        )
+        Text(
+            text = if (paused) "PAUSED $label" else label,
+            color = Color.White,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold
+        )
+    }
 }
 
 private fun presetLabel(preset: Float): String {
@@ -550,10 +710,14 @@ private fun evSteps(state: CameraState): Float {
     return state.exposureCompensation.toFloat()
 }
 
-/** Swipe-up panel with ISO, shutter, focus, white balance and overlay toggles. */
+/** Swipe-up panel with MANUAL (ISO, shutter, focus, WB, overlays) and STYLES (Photographic Styles). */
 @Composable
-private fun ManualDrawer(state: CameraState, actions: CameraActions) {
-    val manual = state.manual
+private fun ControlDrawer(
+    state: CameraState,
+    activeTab: DrawerTab,
+    onSelectTab: (DrawerTab) -> Unit,
+    actions: CameraActions
+) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -562,76 +726,181 @@ private fun ManualDrawer(state: CameraState, actions: CameraActions) {
             .padding(horizontal = 18.dp, vertical = 12.dp)
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 8.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Manual controls", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-            Switch(
-                checked = manual.enabled,
-                onCheckedChange = { actions.onSetManualEnabled(it) },
-                colors = SwitchDefaults.colors(checkedThumbColor = ACCENT, checkedTrackColor = Color(0x66FFD60A))
+            DrawerTabButton(
+                label = "MANUAL",
+                selected = activeTab == DrawerTab.MANUAL,
+                onClick = { onSelectTab(DrawerTab.MANUAL) }
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            DrawerTabButton(
+                label = "STYLES",
+                selected = activeTab == DrawerTab.STYLES,
+                onClick = { onSelectTab(DrawerTab.STYLES) }
             )
         }
 
-        ManualSlider(
-            label = "ISO",
-            valueText = manual.iso.toString(),
-            value = manual.iso.toFloat(),
-            range = state.isoRange.first.toFloat()..state.isoRange.last.toFloat(),
-            enabled = manual.enabled,
-            onChange = { actions.onSetManual(manual.copy(iso = it.toInt())) }
-        )
-
-        // Shutter speed uses a log scale between the sensor's exposure range limits.
-        val minNs = state.exposureTimeRangeNs.first.toDouble().coerceAtLeast(1.0)
-        val maxNs = state.exposureTimeRangeNs.last.toDouble().coerceAtLeast(minNs + 1.0)
-        val currentLog = log10(manual.exposureTimeNs.toDouble().coerceIn(minNs, maxNs))
-        ManualSlider(
-            label = "SHUTTER",
-            valueText = formatShutter(manual.exposureTimeNs),
-            value = currentLog.toFloat(),
-            range = log10(minNs).toFloat()..log10(maxNs).toFloat(),
-            enabled = manual.enabled,
-            onChange = { v ->
-                val ns = 10.0.pow(v.toDouble()).toLong()
-                actions.onSetManual(manual.copy(exposureTimeNs = ns))
-            }
-        )
-
-        val maxFocus = state.maxFocusDistance.coerceAtLeast(0.01f)
-        ManualSlider(
-            label = "FOCUS",
-            valueText = if (manual.focusDistance <= 0.01f) "∞" else String.format(
-                java.util.Locale.US,
-                "%.2f m",
-                1f / manual.focusDistance
-            ),
-            value = manual.focusDistance,
-            range = 0f..maxFocus,
-            enabled = manual.enabled,
-            onChange = { actions.onSetManual(manual.copy(focusDistance = it)) }
-        )
-
-        ManualSlider(
-            label = "WB",
-            valueText = "${manual.whiteBalanceKelvin} K",
-            value = manual.whiteBalanceKelvin.toFloat(),
-            range = 2000f..9000f,
-            enabled = manual.enabled,
-            onChange = { actions.onSetManual(manual.copy(whiteBalanceKelvin = it.toInt())) }
-        )
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 6.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly
-        ) {
-            ToggleChip("ZEBRA", state.zebra) { actions.onToggleZebra() }
-            ToggleChip("PEAKING", state.peaking) { actions.onTogglePeaking() }
-            ToggleChip("HISTOGRAM", state.histogramEnabled) { actions.onToggleHistogram() }
+        if (activeTab == DrawerTab.MANUAL) {
+            ManualDrawerContent(state = state, actions = actions)
+        } else {
+            StylesDrawerContent(style = state.style, onSetStyle = actions::onSetStyle)
         }
+    }
+}
+
+@Composable
+private fun DrawerTabButton(label: String, selected: Boolean, onClick: () -> Unit) {
+    Text(
+        text = label,
+        color = if (selected) Color.Black else Color.White,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (selected) ACCENT else Color(0x33FFFFFF))
+            .clickable { onClick() }
+            .padding(horizontal = 14.dp, vertical = 6.dp)
+    )
+}
+
+@Composable
+private fun StylesDrawerContent(style: StyleSettings, onSetStyle: (StyleSettings) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = style.style.label,
+            color = Color.White,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Text(
+            text = "Reset",
+            color = ACCENT,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier
+                .clip(RoundedCornerShape(10.dp))
+                .clickable { onSetStyle(StyleSettings(style = style.style, tone = 0f, warmth = 0f)) }
+                .padding(horizontal = 8.dp, vertical = 4.dp)
+        )
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        for (preset in PhotoStyle.entries) {
+            ToggleChip(preset.label, selected = style.style == preset) {
+                onSetStyle(style.copy(style = preset))
+            }
+        }
+    }
+
+    ManualSlider(
+        label = "TONE",
+        valueText = String.format(java.util.Locale.US, "%+d", (style.tone * 100).toInt()),
+        value = style.tone,
+        range = -1f..1f,
+        enabled = true,
+        onChange = { onSetStyle(style.copy(tone = it)) }
+    )
+
+    ManualSlider(
+        label = "WARMTH",
+        valueText = String.format(java.util.Locale.US, "%+d", (style.warmth * 100).toInt()),
+        value = style.warmth,
+        range = -1f..1f,
+        enabled = true,
+        onChange = { onSetStyle(style.copy(warmth = it)) }
+    )
+}
+
+@Composable
+private fun ManualDrawerContent(state: CameraState, actions: CameraActions) {
+    val manual = state.manual
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text("Manual controls", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        Switch(
+            checked = manual.enabled,
+            onCheckedChange = { actions.onSetManualEnabled(it) },
+            colors = SwitchDefaults.colors(checkedThumbColor = ACCENT, checkedTrackColor = Color(0x66FFD60A))
+        )
+    }
+
+    ManualSlider(
+        label = "ISO",
+        valueText = manual.iso.toString(),
+        value = manual.iso.toFloat(),
+        range = state.isoRange.first.toFloat()..state.isoRange.last.toFloat(),
+        enabled = manual.enabled,
+        onChange = { actions.onSetManual(manual.copy(iso = it.toInt())) }
+    )
+
+    // Shutter speed uses a log scale between the sensor's exposure range limits.
+    val minNs = state.exposureTimeRangeNs.first.toDouble().coerceAtLeast(1.0)
+    val maxNs = state.exposureTimeRangeNs.last.toDouble().coerceAtLeast(minNs + 1.0)
+    val currentLog = log10(manual.exposureTimeNs.toDouble().coerceIn(minNs, maxNs))
+    ManualSlider(
+        label = "SHUTTER",
+        valueText = formatShutter(manual.exposureTimeNs),
+        value = currentLog.toFloat(),
+        range = log10(minNs).toFloat()..log10(maxNs).toFloat(),
+        enabled = manual.enabled,
+        onChange = { v ->
+            val ns = 10.0.pow(v.toDouble()).toLong()
+            actions.onSetManual(manual.copy(exposureTimeNs = ns))
+        }
+    )
+
+    val maxFocus = state.maxFocusDistance.coerceAtLeast(0.01f)
+    ManualSlider(
+        label = "FOCUS",
+        valueText = if (manual.focusDistance <= 0.01f) "∞" else String.format(
+            java.util.Locale.US,
+            "%.2f m",
+            1f / manual.focusDistance
+        ),
+        value = manual.focusDistance,
+        range = 0f..maxFocus,
+        enabled = manual.enabled,
+        onChange = { actions.onSetManual(manual.copy(focusDistance = it)) }
+    )
+
+    ManualSlider(
+        label = "WB",
+        valueText = "${manual.whiteBalanceKelvin} K",
+        value = manual.whiteBalanceKelvin.toFloat(),
+        range = 2000f..9000f,
+        enabled = manual.enabled,
+        onChange = { actions.onSetManual(manual.copy(whiteBalanceKelvin = it.toInt())) }
+    )
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp),
+        horizontalArrangement = Arrangement.SpaceEvenly
+    ) {
+        ToggleChip("ZEBRA", state.zebra) { actions.onToggleZebra() }
+        ToggleChip("PEAKING", state.peaking) { actions.onTogglePeaking() }
+        ToggleChip("HISTOGRAM", state.histogramEnabled) { actions.onToggleHistogram() }
     }
 }
 

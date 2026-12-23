@@ -224,11 +224,7 @@ class MainActivity : ComponentActivity(), PreviewRenderer.Listener {
             object : CameraActions {
                 override fun onShutter() {
                     if (cameraState.value.shootingMode == ShootingMode.VIDEO) {
-                        val wasRecording = cameraState.value.recording
                         controller.toggleRecording()
-                        if (wasRecording) {
-                            // The saved clip has no still thumbnail: show a notice.
-                        }
                     } else {
                         controller.takePhoto()
                     }
