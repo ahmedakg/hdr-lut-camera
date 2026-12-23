@@ -14,6 +14,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Assemble Camera2Controller from source parts
+        run: |
+          P=app/src/main/java/com/ahmed/hdrlutcamera/camera/Camera2Controller.kt
+          if [ -f tools/parts/c2c.part1 ] && [ -f tools/parts/c2c.part2 ]; then
+            cat tools/parts/c2c.part1 tools/parts/c2c.part2 > "$P"
+            if ! git diff --quiet -- "$P"; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add "$P"
+              git commit -m "Assemble full Camera2Controller.kt from parts"
+              git push
+            fi
+          fi
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
