@@ -1324,3 +1324,604 @@ class Camera2Controller(
                             return
                         }
                         captureSession = session
+                        try {
+                            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+                            builder.addTarget(preview)
+                            builder.addTarget(recSurface)
+                            val callback = previewCallback ?: object : CameraCaptureSession.CaptureCallback() {}
+                            previewBuilder = builder
+                            previewCallback = callback
+                            applyPreviewRequest()
+                            videoRecorder.start()
+                            recordingSessionActive = true
+                            videoStartTimeMs = SystemClock.elapsedRealtime()
+                            videoAccumulatedMs = 0L
+                            publishState {
+                                it.copy(
+                                    recording = true,
+                                    recordingPaused = false,
+                                    recordingElapsedSec = 0
+                                )
+                            }
+                            mainHandler.removeCallbacks(recordingTimer)
+                            mainHandler.postDelayed(recordingTimer, 500L)
+                            mainHandler.post { listener.onNotice("Recording video…") }
+                        } catch (e: Exception) {
+                            videoRecorder.release()
+                            recorderSurface = null
+                            recordingSessionActive = false
+                            if (allowSdrFallback) {
+                                startRecordingSession(device, preview, quality, useHdr = false, allowSdrFallback = false)
+                            } else {
+                                mainHandler.post { listener.onError("Could not start video recording: ${e.message}") }
+                                openRegular()
+                            }
+                        }
+                    }
+
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        videoRecorder.release()
+                        recorderSurface = null
+                        recordingSessionActive = false
+                        if (gen != generation) return
+                        if (allowSdrFallback) {
+                            mainHandler.post { listener.onNotice("HDR video unavailable on this lens; switching to SDR.") }
+                            startRecordingSession(device, preview, quality, useHdr = false, allowSdrFallback = false)
+                        } else {
+                            mainHandler.post { listener.onError("Could not start the video recording session.") }
+                            openRegular()
+                        }
+                    }
+                }
+            )
+            device.createCaptureSession(configuration)
+        } catch (e: Exception) {
+            videoRecorder.release()
+            recorderSurface = null
+            recordingSessionActive = false
+            if (allowSdrFallback) {
+                startRecordingSession(device, preview, quality, useHdr = false, allowSdrFallback = false)
+            } else {
+                mainHandler.post { listener.onError("Could not create video session: ${e.message}") }
+                openRegular()
+            }
+        }
+    }
+
+    private fun stopRecordingInternal(reopenPreview: Boolean) {
+        mainHandler.removeCallbacks(recordingTimer)
+        val wasRecording = recordingSessionActive || videoRecorder.isRecording
+        recordingSessionActive = false
+        recorderSurface = null
+        publishState {
+            it.copy(
+                recording = false,
+                recordingPaused = false,
+                recordingElapsedSec = 0
+            )
+        }
+        try {
+            captureSession?.stopRepeating()
+            captureSession?.abortCaptures()
+        } catch (ignored: Exception) {
+            // Session may already be closing.
+        }
+        if (wasRecording) {
+            videoSaving = true
+            processHandler.post {
+                try {
+                    val uri = videoRecorder.stopAndSave()
+                    val thumb = runBlocking { MediaSaver.loadThumbnail(context, uri) }
+                    mainHandler.post { listener.onCaptureSaved(uri.toString(), thumb) }
+                } catch (e: Exception) {
+                    mainHandler.post { listener.onCaptureFailed("Saving the video failed: ${e.message}") }
+                } finally {
+                    videoSaving = false
+                }
+            }
+        } else {
+            videoRecorder.release()
+        }
+        if (reopenPreview && previewSurface?.isValid == true) {
+            openRegular()
+        }
+    }
+
+    private fun resolveVideoQuality(requested: VideoQuality): VideoQuality {
+        if (supportedVideoSizes.isEmpty()) return requested
+        fun supports(q: VideoQuality): Boolean {
+            val sizeOk = supportedVideoSizes.any { it.width == q.width && it.height == q.height }
+            val fpsOk = availableFpsRanges.isEmpty() || availableFpsRanges.any { it.upper >= q.fps }
+            return sizeOk && fpsOk
+        }
+        if (supports(requested)) return requested
+        for (candidate in listOf(VideoQuality.UHD_30, VideoQuality.FHD_30)) {
+            if (supports(candidate)) return candidate
+        }
+        return VideoQuality.FHD_30
+    }
+
+    private fun pickVideoFpsRange(targetFps: Int): Range<Int>? {
+        if (availableFpsRanges.isEmpty()) return null
+        return availableFpsRanges.firstOrNull { it.lower == targetFps && it.upper == targetFps }
+            ?: availableFpsRanges.filter { it.upper == targetFps }.maxByOrNull { it.lower }
+            ?: availableFpsRanges.filter { it.upper >= targetFps }.minByOrNull { it.upper - targetFps }
+            ?: availableFpsRanges.maxByOrNull { it.upper }
+    }
+
+    private fun buildLogTonemapCurve(): TonemapCurve {
+        // Gentle flat/log-like curve: lifted shadows, soft highlights.
+        val curve = floatArrayOf(
+            0.000f, 0.055f,
+            0.125f, 0.210f,
+            0.250f, 0.350f,
+            0.375f, 0.470f,
+            0.500f, 0.580f,
+            0.625f, 0.675f,
+            0.750f, 0.760f,
+            0.875f, 0.840f,
+            1.000f, 0.920f
+        )
+        return TonemapCurve(curve, curve, curve)
+    }
+
+    private fun bestMode(available: IntArray, preferred: Int, fallback: Int): Int {
+        return when {
+            available.contains(preferred) -> preferred
+            available.contains(fallback) -> fallback
+            else -> available.firstOrNull() ?: fallback
+        }
+    }
+
+    private fun cropRectForZoom(zoom: Float): Rect? {
+        val active = activeArray ?: return null
+        val w = active.width()
+        val h = active.height()
+        if (w <= 0 || h <= 0) return null
+        val cw = (w / zoom).toInt().coerceAtLeast(2)
+        val ch = (h / zoom).toInt().coerceAtLeast(2)
+        val left = active.left + (w - cw) / 2
+        val top = active.top + (h - ch) / 2
+        return Rect(left, top, left + cw, top + ch)
+    }
+
+    private fun meteringRect(): MeteringRectangle? {
+        val point = meteringPoint ?: return null
+        val active = activeArray ?: return null
+        val sensor = displayToSensor(point.x, point.y)
+        val size = (minOf(active.width(), active.height()) * METERING_SIZE).toInt().coerceAtLeast(16)
+        val left = (active.left + (sensor.x * active.width()).toInt() - size / 2)
+            .coerceIn(active.left, active.right - size)
+        val top = (active.top + (sensor.y * active.height()).toInt() - size / 2)
+            .coerceIn(active.top, active.bottom - size)
+        return MeteringRectangle(left, top, size, size, MeteringRectangle.METERING_WEIGHT_MAX)
+    }
+
+    /** Upright display-normalised point -> sensor-normalised point. */
+    private fun displayToSensor(nx: Float, ny: Float): PointF {
+        val displayDeg = when (displayRotation()) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        val delta = ((sensorOrientation - displayDeg) % 360 + 360) % 360
+        return when (delta) {
+            90 -> PointF(ny, 1f - nx)
+            180 -> PointF(1f - nx, 1f - ny)
+            270 -> PointF(1f - ny, nx)
+            else -> PointF(nx, ny)
+        }
+    }
+
+    private fun releaseRegular() {
+        cameraHandler.removeCallbacks(zslTimeout)
+        mainHandler.removeCallbacks(recordingTimer)
+        recordingSessionActive = false
+        recorderSurface = null
+        try {
+            captureSession?.close()
+        } catch (ignored: Exception) {
+            // Already closed.
+        }
+        captureSession = null
+        previewBuilder = null
+        previewCallback = null
+        try {
+            cameraDevice?.close()
+        } catch (ignored: Exception) {
+            // Already closed.
+        }
+        cameraDevice = null
+        try {
+            rawReader?.close()
+        } catch (ignored: Exception) {
+            // Already closed.
+        }
+        rawReader = null
+        synchronized(ringLock) {
+            ring.clear()
+            metaByTimestamp.clear()
+        }
+        pendingZsl = false
+        captureInFlight = false
+    }
+
+    // ----- ZSL RAW ring buffer (ZSL thread) -----
+
+    private fun onRawImageAvailable(gen: Int, reader: ImageReader) {
+        val acquired: Image? = try {
+            reader.acquireNextImage()
+        } catch (e: Exception) {
+            null
+        }
+        if (acquired == null) return
+        val image: Image = acquired
+        if (gen != generation) {
+            image.close()
+            return
+        }
+        try {
+            val plane = image.planes[0]
+            val buffer = plane.buffer
+            buffer.position(0)
+            val copy = ByteBuffer.allocateDirect(buffer.remaining())
+            copy.put(buffer)
+            copy.position(0)
+            synchronized(ringLock) {
+                ring.addLast(
+                    RingFrame(image.timestamp, image.width, image.height, plane.rowStride, plane.pixelStride, copy)
+                )
+                while (ring.size > ZSL_RING_CAPACITY) ring.removeFirst()
+            }
+        } catch (e: Exception) {
+            // Drop this frame; the ring keeps the earlier ones.
+        } finally {
+            image.close()
+        }
+    }
+
+    private fun onResult(gen: Int, result: TotalCaptureResult) {
+        if (gen != generation) return
+        val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: -1L
+        val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+        val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+        val frameDuration = result.get(CaptureResult.SENSOR_FRAME_DURATION) ?: 0L
+        val focusDistance = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f
+        val transform = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
+        val meta = buildMeta(result, exposure)
+        synchronized(ringLock) {
+            if (timestamp >= 0L && meta != null) {
+                metaByTimestamp[timestamp] = meta
+                while (metaByTimestamp.size > META_CAPACITY) {
+                    val oldest = metaByTimestamp.keys.first()
+                    metaByTimestamp.remove(oldest)
+                }
+            }
+        }
+        cameraHandler.post {
+            if (gen != generation) return@post
+            if (exposure > 0L) latestExposureNs = exposure
+            if (iso > 0) latestIso = iso
+            if (frameDuration > 0L) latestFrameDurationNs = frameDuration
+            if (focusDistance >= 0f) latestFocusDistance = focusDistance
+            if (transform != null) latestTransform = transform
+            if (pendingZsl) tryFulfillPendingZsl()
+        }
+    }
+
+    private fun buildMeta(result: TotalCaptureResult, exposureTimeNs: Long): RawMeta? {
+        if (exposureTimeNs <= 0L) return null
+        val dynamicBlack = result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
+        val black = if (dynamicBlack != null && dynamicBlack.size == 4) {
+            floatArrayOf(dynamicBlack[0], dynamicBlack[1], dynamicBlack[2], dynamicBlack[3])
+        } else {
+            val pattern = blackPattern
+            if (pattern != null) {
+                val values = IntArray(BlackLevelPattern.COUNT)
+                pattern.copyTo(values, 0)
+                floatArrayOf(values[0].toFloat(), values[1].toFloat(), values[2].toFloat(), values[3].toFloat())
+            } else {
+                floatArrayOf(0f, 0f, 0f, 0f)
+            }
+        }
+        val gainsVector = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
+        val gains = if (gainsVector != null) {
+            floatArrayOf(gainsVector.red, gainsVector.greenEven, gainsVector.greenOdd, gainsVector.blue)
+        } else {
+            floatArrayOf(1f, 1f, 1f, 1f)
+        }
+        val transform = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
+        val ccm = FloatArray(9) { index ->
+            val row = index / 3
+            val col = index % 3
+            val element = transform?.getElement(col, row)
+            if (element != null && element.denominator != 0) {
+                element.numerator.toFloat() / element.denominator.toFloat()
+            } else if (row == col) {
+                1f
+            } else {
+                0f
+            }
+        }
+        return RawMeta(black, gains, ccm, exposureTimeNs)
+    }
+
+    // ----- Shutter (camera thread) -----
+
+    private fun takePhotoInternal() {
+        val mode = state.mode
+        if (mode != CaptureMode.NATURAL) {
+            publishState { it.copy(capturing = true) }
+            extensionsManager.takePhoto()
+            return
+        }
+        val device = cameraDevice
+        if (device == null || captureSession == null || rawReader == null) {
+            failCapture("The camera is not ready yet.")
+            return
+        }
+        if (captureInFlight || pendingZsl) {
+            mainHandler.post { listener.onNotice("A photo is still being saved. Please wait.") }
+            return
+        }
+        pendingFormat = state.format
+        pendingRotation = jpegOrientation()
+        pendingZoom = cameraZoom.coerceAtLeast(1f)
+        pendingStyle = state.style
+        pendingExif = ExifData(
+            focalLengthMm = lensFocalMm,
+            aperture = lensAperture,
+            iso = if (state.manual.enabled) state.manual.iso else latestIso,
+            exposureTimeNs = if (state.manual.enabled) state.manual.exposureTimeNs else latestExposureNs,
+            lensLabel = state.lenses.firstOrNull { it.id == state.selectedLensId }?.label ?: "Rear"
+        )
+        pendingZsl = true
+        captureInFlight = true
+        publishState { it.copy(capturing = true) }
+        mainHandler.post { listener.onCaptureStarted() }
+        tryFulfillPendingZsl()
+        if (pendingZsl) {
+            cameraHandler.removeCallbacks(zslTimeout)
+            cameraHandler.postDelayed(zslTimeout, ZSL_WAIT_TIMEOUT_MS)
+        }
+    }
+
+    private fun tryFulfillPendingZsl() {
+        if (!pendingZsl) return
+        val snapshot: List<Pair<RingFrame, RawMeta>> = synchronized(ringLock) {
+            val ready = ring.filter { metaByTimestamp.containsKey(it.timestamp) }
+            if (ready.size < ZSL_FRAMES) {
+                emptyList()
+            } else {
+                ready.sortedBy { it.timestamp }.takeLast(ZSL_FRAMES).map { frame ->
+                    frame to metaByTimestamp.getValue(frame.timestamp)
+                }
+            }
+        }
+        if (snapshot.size < ZSL_FRAMES) return
+        pendingZsl = false
+        cameraHandler.removeCallbacks(zslTimeout)
+        val format = pendingFormat
+        val rotation = pendingRotation
+        val zoom = pendingZoom
+        val style = pendingStyle
+        val exif = pendingExif ?: ExifData(lensFocalMm, lensAperture, latestIso, latestExposureNs, "Rear")
+        val cfa = cfaArrangement
+        val white = whiteLevel
+        val wbGains = snapshot[ZSL_FRAMES / 2].second.gains
+        val ccm = snapshot[ZSL_FRAMES / 2].second.ccm
+        val blackAvg = snapshot[ZSL_FRAMES / 2].second.black.average().toFloat()
+        processHandler.post {
+            processSnapshot(snapshot, format, rotation, zoom, style, exif, cfa, white, blackAvg, wbGains, ccm)
+        }
+    }
+
+    private fun failCapture(message: String) {
+        pendingZsl = false
+        captureInFlight = false
+        cameraHandler.removeCallbacks(zslTimeout)
+        publishState { it.copy(capturing = false) }
+        mainHandler.post { listener.onCaptureFailed(message) }
+    }
+
+    // ----- Processing (process thread) -----
+
+    private fun processor(style: StyleSettings): RawProcessor? {
+        var p = rawProcessor
+        if (p == null) {
+            p = try {
+                RawProcessor().also { proc ->
+                    proc.loadLut(StyleShader.buildLut(style))
+                    loadedStyle = style
+                }
+            } catch (e: Throwable) {
+                mainHandler.post { listener.onCaptureFailed("The RAW processor could not start: ${e.message}") }
+                return null
+            }
+            rawProcessor = p
+        } else if (loadedStyle != style) {
+            try {
+                p.loadLut(StyleShader.buildLut(style))
+                loadedStyle = style
+            } catch (e: Throwable) {
+                p.loadLut(CubeLut.identity())
+                loadedStyle = null
+            }
+        }
+        return p
+    }
+
+    private fun processSnapshot(
+        snapshot: List<Pair<RingFrame, RawMeta>>,
+        format: OutputFormat,
+        rotation: Int,
+        zoom: Float,
+        style: StyleSettings,
+        exif: ExifData,
+        cfa: Int,
+        white: Int,
+        blackAvg: Float,
+        wbGains: FloatArray,
+        ccm: FloatArray
+    ) {
+        try {
+            val savedUri: android.net.Uri = when (format) {
+                OutputFormat.DNG -> {
+                    val frame = snapshot.last().first
+                    val meta = snapshot.last().second
+                    val rawBytes = ByteArray(frame.data.capacity())
+                    frame.data.position(0)
+                    frame.data.get(rawBytes)
+                    frame.data.position(0)
+                    val dng = DngFrame(
+                        width = frame.width,
+                        height = frame.height,
+                        rowStride = frame.rowStride,
+                        pixelStride = frame.pixelStride,
+                        bytes = rawBytes,
+                        cfaArrangement = cfa,
+                        blackLevel = blackAvg,
+                        whiteLevel = white,
+                        gains = meta.gains,
+                        ccm = meta.ccm,
+                        exposureTimeNs = meta.exposureTimeNs,
+                        iso = exif.iso,
+                        orientationDegrees = rotation,
+                        lensLabel = exif.lensLabel
+                    )
+                    runBlocking { MediaSaver.saveDng(context, dng) }
+                }
+                OutputFormat.JPEG, OutputFormat.ULTRA_HDR -> {
+                    val proc = processor(style) ?: throw IllegalStateException("RAW processor is not ready.")
+                    val frames = Array(ZSL_FRAMES) { index ->
+                        val (ringFrame, meta) = snapshot[index]
+                        ringFrame.data.position(0)
+                        val copied = proc.copyRaw(
+                            index,
+                            ringFrame.data,
+                            ringFrame.width,
+                            ringFrame.height,
+                            ringFrame.rowStride,
+                            ringFrame.pixelStride
+                        )
+                        if (!copied) throw IllegalStateException("A buffered RAW frame could not be copied.")
+                        BurstFrameSpec(
+                            slot = index,
+                            black = meta.black,
+                            whiteLevel = white.toFloat(),
+                            exposureTimeNs = meta.exposureTimeNs
+                        )
+                    }
+                    val referenceIndex = ZSL_FRAMES / 2
+                    val spec = BurstProcessSpec(
+                        width = snapshot[0].first.width,
+                        height = snapshot[0].first.height,
+                        arrangement = cfa,
+                        frames = frames,
+                        referenceIndex = referenceIndex,
+                        gains = wbGains,
+                        ccm = ccm,
+                        rotationDegrees = rotation,
+                        zoom = zoom
+                    )
+                    val jpeg = proc.processToJpeg(spec)
+                    runBlocking {
+                        MediaSaver.saveJpeg(context, jpeg, exif, ultraHdr = format == OutputFormat.ULTRA_HDR)
+                    }
+                }
+            }
+            val thumb = runBlocking { MediaSaver.loadThumbnail(context, savedUri) }
+            captureInFlight = false
+            publishState { it.copy(capturing = false) }
+            mainHandler.post { listener.onCaptureSaved(savedUri.toString(), thumb) }
+        } catch (e: Exception) {
+            captureInFlight = false
+            publishState { it.copy(capturing = false) }
+            mainHandler.post { listener.onCaptureFailed("Saving the photo failed: ${e.message}") }
+        }
+    }
+
+    // ----- Helpers -----
+
+    private fun publishState(transform: (CameraState) -> CameraState) {
+        val next = transform(state)
+        state = next
+        mainHandler.post { listener.onStateChanged(next) }
+    }
+
+    private fun choosePreviewSize(sizes: Array<Size>?, forVideo: Boolean = false): Size {
+        if (sizes == null || sizes.isEmpty()) return if (forVideo) Size(1920, 1080) else Size(1920, 1440)
+        val targetAspect = if (forVideo) 16f / 9f else 4f / 3f
+        val maxW = if (forVideo) 1920 else 4096
+        val maxH = if (forVideo) 1080 else 3072
+        val capped = sizes.filter { it.width <= maxW && it.height <= maxH }
+        val pool = if (capped.isNotEmpty()) capped else sizes.toList()
+        return pool.sortedWith(
+            compareBy<Size> { abs(aspect(it) - targetAspect) }
+                .thenByDescending { it.width.toLong() * it.height }
+        ).first()
+    }
+
+    private fun aspect(size: Size): Float =
+        maxOf(size.width, size.height).toFloat() / minOf(size.width, size.height).toFloat()
+
+    private fun displayRotation(): Int {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                context.display?.rotation ?: Surface.ROTATION_0
+            } else {
+                val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay.rotation
+            }
+        } catch (e: Exception) {
+            Surface.ROTATION_0
+        }
+    }
+
+    private fun jpegOrientation(): Int {
+        val deviceDegrees = when (displayRotation()) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        return (sensorOrientation - deviceDegrees + 360) % 360
+    }
+
+    /** Approximate white balance gains (R, G, B) for a colour temperature in Kelvin. */
+    private fun whiteBalanceGains(kelvin: Int): FloatArray {
+        val t = (kelvin.coerceIn(2000, 9000) / 100f)
+        var red: Float
+        var green: Float
+        var blue: Float
+        if (t <= 66f) {
+            red = 255f
+            green = (99.4708025861f * kotlin.math.ln(t.toDouble()).toFloat() - 161.1195681661f)
+            blue = if (t <= 19f) 0f else (138.5177312231f * kotlin.math.ln((t - 10f).toDouble()).toFloat() - 305.0447927307f)
+        } else {
+            red = 329.698727446f * (t - 60f).toDouble().pow(-0.1332047592).toFloat()
+            green = 288.1221695283f * (t - 60f).toDouble().pow(-0.0755148492).toFloat()
+            blue = 255f
+        }
+        red = red.coerceIn(1f, 255f)
+        green = green.coerceIn(1f, 255f)
+        blue = blue.coerceIn(1f, 255f)
+        // Inverse of the colour temperature tint, normalised so green is 1.
+        val invR = 255f / red
+        val invG = 255f / green
+        val invB = 255f / blue
+        val norm = invG.coerceAtLeast(0.0001f)
+        return floatArrayOf((invR / norm).coerceIn(0.25f, 4f), 1f, (invB / norm).coerceIn(0.25f, 4f))
+    }
+
+    companion object {
+        private const val ZSL_RING_CAPACITY = 6
+        private const val ZSL_FRAMES = 5
+        private const val RAW_MAX_IMAGES = 8
+        private const val META_CAPACITY = 32
+        private const val METERING_SIZE = 0.15f
+        private const val ZSL_WAIT_TIMEOUT_MS = 2500L
+    }
+}
