@@ -230,6 +230,7 @@ class Camera2Controller(
     private var cameraManager: CameraManager? = null
     private var logicalRearId: String = ""
     private var openCameraId: String = ""
+    private var logicalFallback = false
     private var lensToCameraId: Map<String, String> = emptyMap()
     private var previewSurface: Surface? = null
     private var cameraDevice: CameraDevice? = null
@@ -678,8 +679,13 @@ class Camera2Controller(
                     )
                 }
             }
+            if (logicalRearId.isEmpty()) logicalRearId = findLogicalRearId(manager)
             val lens = pickLensForZoom(state.zoomRatio) ?: state.lenses.firstOrNull() ?: return
-            val openId = lensToCameraId[lens.id] ?: lens.id
+            // Always open the logical rear camera. Physical camera ids that are not in
+            // CameraManager.getCameraIdList() cannot be opened directly on Android 10+.
+            // The selected lens is picked per output with setPhysicalCameraId instead.
+            val openId = logicalRearId.ifEmpty { lensToCameraId[lens.id] ?: lens.id }
+            logicalFallback = false
             lensBaseZoom = lens.baseZoom
             cameraZoom = (state.zoomRatio / lens.baseZoom).coerceAtLeast(1f)
             lensFocalMm = lens.focalLengthMm
@@ -838,7 +844,13 @@ class Camera2Controller(
         previewTarget: Surface,
         lens: LensInfo
     ) {
-        val characteristics = manager.getCameraCharacteristics(cameraId)
+        // Lens-specific data (sensor size, RAW, AF/AE modes) belongs to the physical camera.
+        val physicalId = lensToCameraId[lens.id] ?: lens.id
+        val characteristics = try {
+            manager.getCameraCharacteristics(physicalId)
+        } catch (e: Exception) {
+            manager.getCameraCharacteristics(cameraId)
+        }
         val caps = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
         if (state.shootingMode == ShootingMode.PHOTO &&
             !caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
@@ -954,6 +966,13 @@ class Camera2Controller(
                     if (gen == generation) {
                         cameraDevice = null
                         captureSession = null
+                        previewBuilder = null
+                        previewCallback = null
+                        try {
+                            rawReader?.close()
+                        } catch (ignored: Exception) {
+                        }
+                        rawReader = null
                         mainHandler.post { listener.onError("The camera was disconnected.") }
                     }
                 }
@@ -963,6 +982,13 @@ class Camera2Controller(
                     if (gen == generation) {
                         cameraDevice = null
                         captureSession = null
+                        previewBuilder = null
+                        previewCallback = null
+                        try {
+                            rawReader?.close()
+                        } catch (ignored: Exception) {
+                        }
+                        rawReader = null
                         mainHandler.post { listener.onError("The camera reported an error (code $error).") }
                     }
                 }
@@ -974,6 +1000,14 @@ class Camera2Controller(
         }
     }
 
+    /** Physical camera id for the selected lens, or null when it is the logical camera. */
+    private fun boundPhysicalId(): String? {
+        if (logicalFallback) return null
+        val openId = openCameraId
+        val bound = lensToCameraId[openId] ?: openId
+        return if (bound.isNotEmpty() && bound != logicalRearId) bound else null
+    }
+
     private fun createSession(
         gen: Int,
         camera: CameraDevice,
@@ -982,20 +1016,16 @@ class Camera2Controller(
         previewSize: Size
     ) {
         try {
+            val physicalId = boundPhysicalId()
             val outputs = ArrayList<OutputConfiguration>()
+            // Bind every output to the selected physical lens; the logical camera is the
+            // one that stays open, as Android requires.
             val previewConfig = OutputConfiguration(previewTarget)
+            if (physicalId != null) previewConfig.setPhysicalCameraId(physicalId)
             outputs += previewConfig
             if (rawSurface != null) {
                 val rawConfig = OutputConfiguration(rawSurface)
-                // Bind the surface to the selected physical rear sub-camera when it differs
-                // from the logical camera, so each stream comes from that physical sensor.
-                val openId = openCameraId
-                val boundPhysical = lensToCameraId[openId] ?: openId
-                if (boundPhysical.isNotEmpty() && boundPhysical != logicalRearId) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        rawConfig.setPhysicalCameraId(boundPhysical)
-                    }
-                }
+                if (physicalId != null) rawConfig.setPhysicalCameraId(physicalId)
                 outputs += rawConfig
             }
             val configuration = SessionConfiguration(
@@ -1013,7 +1043,12 @@ class Camera2Controller(
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        if (gen == generation) {
+                        if (gen != generation) return
+                        if (physicalId != null && !logicalFallback) {
+                            // Some devices reject a physical-only stream set: retry on the logical camera.
+                            logicalFallback = true
+                            createSession(gen, camera, previewTarget, rawSurface, previewSize)
+                        } else {
                             mainHandler.post { listener.onError("The camera preview session could not start.") }
                         }
                     }
@@ -1022,7 +1057,12 @@ class Camera2Controller(
             camera.createCaptureSession(configuration)
         } catch (e: Exception) {
             if (gen == generation) {
-                mainHandler.post { listener.onError("The camera session could not be created: ${e.message}") }
+                if (boundPhysicalId() != null && !logicalFallback) {
+                    logicalFallback = true
+                    createSession(gen, camera, previewTarget, rawSurface, previewSize)
+                } else {
+                    mainHandler.post { listener.onError("The camera session could not be created: ${e.message}") }
+                }
             }
         }
     }
@@ -1308,6 +1348,11 @@ class Camera2Controller(
         try {
             val previewConfig = OutputConfiguration(preview)
             val recConfig = OutputConfiguration(recSurface)
+            val videoPhysicalId = boundPhysicalId()
+            if (videoPhysicalId != null) {
+                previewConfig.setPhysicalCameraId(videoPhysicalId)
+                recConfig.setPhysicalCameraId(videoPhysicalId)
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && useHdr && videoRecorder.isHdrOutput) {
                 recConfig.dynamicRangeProfile = DynamicRangeProfiles.HLG10
             }
