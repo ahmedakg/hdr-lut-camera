@@ -11,7 +11,9 @@ import android.view.Surface
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material.MaterialTheme
 import androidx.compose.material.darkColors
@@ -29,6 +31,7 @@ import com.ahmed.hdrlutcamera.camera.ManualControls
 import com.ahmed.hdrlutcamera.camera.ShootingMode
 import com.ahmed.hdrlutcamera.ui.CameraActions
 import com.ahmed.hdrlutcamera.ui.CameraScreen
+import kotlinx.coroutines.delay
 
 /**
  * Hosts the Jetpack Compose camera UI and the GL viewfinder.
@@ -49,6 +52,16 @@ class MainActivity : ComponentActivity(), PreviewRenderer.Listener {
 
     private val cameraState = mutableStateOf(CameraState())
     private val lastThumbnail = mutableStateOf<Bitmap?>(null)
+    private val bannerMessage = mutableStateOf<String?>(null)
+    private val bannerLong = mutableStateOf(false)
+    private val bannerSeq = mutableStateOf(0)
+
+    /** Shows a short message inside the app, above the controls. */
+    private fun showBanner(message: String, long: Boolean = false) {
+        bannerMessage.value = message
+        bannerLong.value = long
+        bannerSeq.value++
+    }
 
     private val controller: Camera2Controller by lazy {
         Camera2Controller(this, controllerListener)
@@ -65,11 +78,11 @@ class MainActivity : ComponentActivity(), PreviewRenderer.Listener {
         }
 
         override fun onNotice(message: String) {
-            Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
+            showBanner(message)
         }
 
         override fun onError(message: String) {
-            Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+            showBanner(message, long = true)
         }
 
         override fun onCaptureStarted() {
@@ -78,16 +91,20 @@ class MainActivity : ComponentActivity(), PreviewRenderer.Listener {
 
         override fun onCaptureSaved(uri: String, thumbnail: Bitmap?) {
             if (thumbnail != null) lastThumbnail.value = thumbnail
-            Toast.makeText(this@MainActivity, "Saved to the gallery.", Toast.LENGTH_SHORT).show()
+            showBanner("Saved to the gallery.")
         }
 
         override fun onCaptureFailed(message: String) {
-            Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+            showBanner(message, long = true)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         renderer = PreviewRenderer(this, LUT_ASSET_PATH, this).apply {
             // Neutral, natural look in the viewfinder: filmic highlight roll-off only.
@@ -193,7 +210,7 @@ class MainActivity : ComponentActivity(), PreviewRenderer.Listener {
 
     override fun onRendererError(message: String) {
         runOnUiThread {
-            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            showBanner(message, long = true)
         }
     }
 
@@ -210,6 +227,13 @@ class MainActivity : ComponentActivity(), PreviewRenderer.Listener {
     @Composable
     private fun CameraApp() {
         val state = cameraState.value
+        val banner = bannerMessage.value
+        LaunchedEffect(bannerSeq.value) {
+            if (banner != null) {
+                delay(if (bannerLong.value) 4000L else 2000L)
+                bannerMessage.value = null
+            }
+        }
         LaunchedEffect(state.zebra, state.peaking, state.histogramEnabled) {
             renderer.zebraEnabled = state.zebra
             renderer.peakingEnabled = state.peaking
@@ -318,6 +342,7 @@ class MainActivity : ComponentActivity(), PreviewRenderer.Listener {
         CameraScreen(
             state = state,
             lastThumbnail = lastThumbnail.value,
+            banner = banner,
             actions = actions,
             preview = { Viewfinder() }
         )
