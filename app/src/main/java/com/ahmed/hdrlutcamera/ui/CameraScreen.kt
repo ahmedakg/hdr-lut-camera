@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -28,6 +30,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.Slider
@@ -54,6 +59,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ahmed.hdrlutcamera.PhotoStyle
@@ -121,7 +127,8 @@ fun CameraScreen(
     state: CameraState,
     lastThumbnail: Bitmap?,
     preview: @Composable () -> Unit,
-    actions: CameraActions
+    actions: CameraActions,
+    banner: String? = null
 ) {
     val haptic = LocalHapticFeedback.current
     val isVideo = state.shootingMode == ShootingMode.VIDEO
@@ -203,6 +210,7 @@ fun CameraScreen(
                     histogram = state.histogram,
                     modifier = Modifier
                         .align(Alignment.TopStart)
+                        .windowInsetsPadding(WindowInsets.statusBars)
                         .padding(start = 14.dp, top = 96.dp)
                 )
             }
@@ -233,7 +241,9 @@ fun CameraScreen(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
-                .padding(top = 12.dp, start = 10.dp, end = 10.dp),
+                .windowInsetsPadding(WindowInsets.statusBars)
+                .windowInsetsPadding(WindowInsets.displayCutout)
+                .padding(top = 8.dp, start = 10.dp, end = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Row(
@@ -334,12 +344,33 @@ fun CameraScreen(
             }
         }
 
+        // In-app message banner, below the top bar.
+        if (banner != null) {
+            Text(
+                text = banner,
+                color = Color.White,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .windowInsetsPadding(WindowInsets.statusBars)
+                    .windowInsetsPadding(WindowInsets.displayCutout)
+                    .padding(top = 96.dp, start = 24.dp, end = 24.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color(0xE6000000))
+                    .padding(horizontal = 16.dp, vertical = 9.dp)
+            )
+        }
+
         // ----- Bottom bar + swipe-up drawer -----
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(bottom = 24.dp),
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .windowInsetsPadding(WindowInsets.displayCutout)
+                .padding(bottom = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             AnimatedVisibility(visible = drawerOpen && !state.recording) {
