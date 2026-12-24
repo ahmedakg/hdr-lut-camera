@@ -1,25 +1,15 @@
-    private fun createSession(
-        gen: Int,
-        camera: CameraDevice,
-        previewTarget: Surface,
-        rawSurface: Surface?,
-        previewSize: Size
     ) {
         try {
+            val physicalId = boundPhysicalId()
             val outputs = ArrayList<OutputConfiguration>()
+            // Bind every output to the selected physical lens; the logical camera is the
+            // one that stays open, as Android requires.
             val previewConfig = OutputConfiguration(previewTarget)
+            if (physicalId != null) previewConfig.setPhysicalCameraId(physicalId)
             outputs += previewConfig
             if (rawSurface != null) {
                 val rawConfig = OutputConfiguration(rawSurface)
-                // Bind the surface to the selected physical rear sub-camera when it differs
-                // from the logical camera, so each stream comes from that physical sensor.
-                val openId = openCameraId
-                val boundPhysical = lensToCameraId[openId] ?: openId
-                if (boundPhysical.isNotEmpty() && boundPhysical != logicalRearId) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        rawConfig.setPhysicalCameraId(boundPhysical)
-                    }
-                }
+                if (physicalId != null) rawConfig.setPhysicalCameraId(physicalId)
                 outputs += rawConfig
             }
             val configuration = SessionConfiguration(
@@ -37,7 +27,12 @@
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        if (gen == generation) {
+                        if (gen != generation) return
+                        if (physicalId != null && !logicalFallback) {
+                            // Some devices reject a physical-only stream set: retry on the logical camera.
+                            logicalFallback = true
+                            createSession(gen, camera, previewTarget, rawSurface, previewSize)
+                        } else {
                             mainHandler.post { listener.onError("The camera preview session could not start.") }
                         }
                     }
@@ -46,7 +41,12 @@
             camera.createCaptureSession(configuration)
         } catch (e: Exception) {
             if (gen == generation) {
-                mainHandler.post { listener.onError("The camera session could not be created: ${e.message}") }
+                if (boundPhysicalId() != null && !logicalFallback) {
+                    logicalFallback = true
+                    createSession(gen, camera, previewTarget, rawSurface, previewSize)
+                } else {
+                    mainHandler.post { listener.onError("The camera session could not be created: ${e.message}") }
+                }
             }
         }
     }
@@ -332,6 +332,11 @@
         try {
             val previewConfig = OutputConfiguration(preview)
             val recConfig = OutputConfiguration(recSurface)
+            val videoPhysicalId = boundPhysicalId()
+            if (videoPhysicalId != null) {
+                previewConfig.setPhysicalCameraId(videoPhysicalId)
+                recConfig.setPhysicalCameraId(videoPhysicalId)
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && useHdr && videoRecorder.isHdrOutput) {
                 recConfig.dynamicRangeProfile = DynamicRangeProfiles.HLG10
             }
