@@ -231,6 +231,7 @@ class Camera2Controller(
     private var logicalRearId: String = ""
     private var openCameraId: String = ""
     private var logicalFallback = false
+    private var disconnectRetryCount = 0
     private var lensToCameraId: Map<String, String> = emptyMap()
     private var previewSurface: Surface? = null
     private var cameraDevice: CameraDevice? = null
@@ -635,6 +636,7 @@ class Camera2Controller(
     }
 
     private fun openActiveMode() {
+        disconnectRetryCount = 0
         val surface = previewSurface
         if (surface == null || !surface.isValid) return
         if (!context.hasCameraPermission()) {
@@ -655,6 +657,8 @@ class Camera2Controller(
     }
 
     private fun openRegular() {
+        // Note: disconnectRetryCount is reset by openActiveMode() and applyUiZoom(),
+        // not here, so an automatic reconnect uses the same one-retry budget.
         val surface = previewSurface ?: return
         if (!surface.isValid) return
         val manager = cameraManagerOrError() ?: return
@@ -685,7 +689,8 @@ class Camera2Controller(
             // CameraManager.getCameraIdList() cannot be opened directly on Android 10+.
             // The selected lens is picked per output with setPhysicalCameraId instead.
             val openId = logicalRearId.ifEmpty { lensToCameraId[lens.id] ?: lens.id }
-            logicalFallback = false
+            // Keep a learned logical-camera fallback when reconnecting the same lens.
+            if (lens.id != openCameraId) logicalFallback = false
             lensBaseZoom = lens.baseZoom
             cameraZoom = (state.zoomRatio / lens.baseZoom).coerceAtLeast(1f)
             lensFocalMm = lens.focalLengthMm
@@ -830,6 +835,7 @@ class Camera2Controller(
             return
         }
         if (!sameLens && previewSurface?.isValid == true) {
+            disconnectRetryCount = 0
             openRegular()
             return
         }
@@ -963,40 +969,52 @@ class Camera2Controller(
 
                 override fun onDisconnected(camera: CameraDevice) {
                     camera.close()
-                    if (gen == generation) {
-                        cameraDevice = null
-                        captureSession = null
-                        previewBuilder = null
-                        previewCallback = null
-                        try {
-                            rawReader?.close()
-                        } catch (ignored: Exception) {
-                        }
-                        rawReader = null
-                        mainHandler.post { listener.onError("The camera was disconnected.") }
-                    }
+                    handleDeviceFailure(gen, "The camera was disconnected.")
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
                     camera.close()
-                    if (gen == generation) {
-                        cameraDevice = null
-                        captureSession = null
-                        previewBuilder = null
-                        previewCallback = null
-                        try {
-                            rawReader?.close()
-                        } catch (ignored: Exception) {
-                        }
-                        rawReader = null
-                        mainHandler.post { listener.onError("The camera reported an error (code $error).") }
-                    }
+                    handleDeviceFailure(gen, "The camera reported an error (code $error).")
                 }
             }, cameraHandler)
         } catch (e: CameraAccessException) {
             mainHandler.post { listener.onError("The camera could not be opened: ${e.message}") }
         } catch (e: SecurityException) {
             mainHandler.post { listener.onError("Camera permission is missing.") }
+        }
+    }
+
+    /** Closes the session, device, RAW reader, ring and any active recording after a device failure. */
+    private fun closeAfterFailure() {
+        mainHandler.removeCallbacks(recordingTimer)
+        if (recordingSessionActive || videoRecorder.isRecording) {
+            recordingSessionActive = false
+            recorderSurface = null
+            try {
+                videoRecorder.cancel()
+            } catch (ignored: Exception) {
+                // The recorder is already gone with the camera device.
+            }
+            publishState { it.copy(recording = false, recordingPaused = false, recordingElapsedSec = 0) }
+        }
+        releaseRegular()
+    }
+
+    /** On a disconnect or device error: close all resources and retry the open once. */
+    private fun handleDeviceFailure(gen: Int, message: String) {
+        if (gen != generation) return
+        closeAfterFailure()
+        val surface = previewSurface
+        val canRetry = disconnectRetryCount < 1 &&
+            surface != null && surface.isValid && context.hasCameraPermission()
+        if (canRetry) {
+            disconnectRetryCount++
+            mainHandler.post { listener.onNotice("Camera disconnected. Reopening") }
+            cameraHandler.postDelayed({
+                if (gen == generation) openRegular()
+            }, 400L)
+        } else {
+            mainHandler.post { listener.onError(message) }
         }
     }
 
